@@ -1,0 +1,91 @@
+# Which backed-up state restore-now applies to the target machine.
+#
+#   <condition> path <glob>          file or directory in the backup
+#   <condition> pkg  <regex>         package name (extended regex, whole name)
+#   <condition> line <file> <regex>  lines in <file> to comment out
+#
+# condition is a hardware trait (bin/lib/hardware.sh) or "never". When it is
+# false on the target, the item is withheld: paths go to /var/lib/restore-now/reference,
+# packages are skipped, matching lines are commented out. A path matched by
+# several rules applies only if every rule's condition holds.
+# ~ is the backup user's home. Globs follow bash rules; * does not cross /.
+
+# --- Identity, storage and boot: the fresh install owns these ---
+never path /etc/fstab
+never path /etc/crypttab
+never path /etc/hostname
+never path /etc/hosts
+never path /etc/machine-id
+never path /etc/passwd
+never path /etc/passwd-
+never path /etc/shadow
+never path /etc/shadow-
+never path /etc/group
+never path /etc/group-
+never path /etc/gshadow
+never path /etc/gshadow-
+never path /etc/subuid
+never path /etc/subuid-
+never path /etc/subgid
+never path /etc/subgid-
+never path /etc/mkinitcpio.conf
+never path /etc/mkinitcpio.d
+never path /etc/limine-entry-tool.d
+# BOOT_ORDER and the extra kernel cmdline from this file are merged by restore-now.
+never path /etc/default/limine
+never path /boot
+# restore-now writes pacman.conf for the target CPU; mirrorlists come from packages.
+never path /etc/pacman.conf
+never path /etc/pacman.d/*mirrorlist*
+never path /etc/pacman.d/gnupg
+never path /etc/ssh/ssh_host_*
+never path /etc/credstore
+never path /etc/credstore.encrypted
+never path /etc/cryptsetup-keys.d
+never path /etc/X11
+# Generated on the target by its own packages and hooks.
+never path /etc/ld.so.cache
+never path /etc/os-release
+never path /etc/.pwd.lock
+never path /etc/.updated
+never path /etc/ssl/certs
+never path /etc/ca-certificates/extracted
+never path /var/lib/bluetooth
+never path /var/lib/sbctl
+# usbguard rules name this machine's USB devices; enabled elsewhere they can
+# block every keyboard. Regenerate by hand (see README).
+never path /etc/usbguard
+never path /etc/systemd/system/*.wants/usbguard.service
+
+# --- NVIDIA ---
+# The right driver depends on the target's GPU generation; install it there.
+never pkg (nvidia|nvidia-open|nvidia-dkms|nvidia-open-dkms|nvidia-utils|lib32-nvidia-utils|libva-nvidia-driver|opencl-nvidia|lib32-opencl-nvidia|nvidia-580xx-.*|lib32-nvidia-580xx-utils)
+nvidia pkg (python-nvidia-ml-py|nvidia-prime|nvidia-settings)
+nvidia path /etc/modprobe.d/nvidia*.conf
+nvidia path /etc/mkinitcpio.conf.d/nvidia.conf
+nvidia path /etc/systemd/system/*.wants/nvidia-*
+
+# --- GPU vendor ---
+intel_gpu pkg (intel-media-driver|libva-intel-driver|vulkan-intel|lib32-vulkan-intel|intel-gpu-tools)
+amd_gpu pkg (vulkan-radeon|lib32-vulkan-radeon|xf86-video-amdgpu)
+intel_gpu line ~/.config/hypr/hyprland.lua ^hl\.env\("LIBVA_DRIVER_NAME", "iHD"\)
+# Intel iGPU + NVIDIA dGPU: /dev/dri/igpu exists only with both.
+hybrid path /etc/udev/rules.d/99-igpu-alias.rules
+
+# --- CPU vendor ---
+intel_cpu pkg (intel-ucode|thermald)
+amd_cpu pkg amd-ucode
+intel_cpu path /etc/thermald
+intel_cpu path /etc/systemd/system/*.wants/thermald.service
+intel_cpu path /etc/systemd/system/dbus-org.freedesktop.thermald.service
+
+# --- Same machine model only: PCI addresses and power limits tuned for one model ---
+same_model path /etc/tlp.d/10-cpu.conf
+same_model path /etc/udev/rules.d/99-gpu-power.rules
+
+# --- Laptop power management ---
+laptop pkg (tlp|tlp-rdw)
+laptop path /etc/tlp.conf
+laptop path /etc/tlp.d
+laptop path /etc/systemd/system/*.wants/tlp.service
+laptop path /etc/systemd/system/power-profiles-daemon.service

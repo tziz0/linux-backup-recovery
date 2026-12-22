@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+UNITS=(
+  linux-backup.service
+  linux-backup.timer
+  linux-backup-failure.service
+)
+
+usage() {
+  cat <<'EOF'
+Install or remove the daily linux-backup systemd timer and the
+backup-now / restore-now / backup-usb commands in /usr/local/bin.
+
+  ./bin/install-timer
+  ./bin/install-timer --uninstall
+  ./bin/install-timer -h|--help
+EOF
+}
+
+# Root-owned copy of the code. The timer, the failure notice and the
+# /usr/local/bin commands run this copy, so nothing root runs unattended can be
+# rewritten from the user account. Edit the kit, then rerun install-timer.
+CODE_DEST=/usr/local/libexec/linux-backup-recovery
+
+deploy_code() {
+  [[ "$CODE_DIR" != "$CODE_DEST" ]] || die "run bin/install-timer from the kit, not from $CODE_DEST"
+  local new="$CODE_DEST.new" old="$CODE_DEST.old" f loc
+  loc="$(mktemp)"
+  printf '%s\n' "$KIT_DIR" >"$loc"
+  as_root rm -rf -- "$new" "$old"
+  as_root install -d -m 755 -o root -g root "$new" "$new/bin" "$new/bin/lib" "$new/config"
+  as_root install -m 755 -o root -g root "$CODE_DIR/backup-now" "$CODE_DIR/restore-now" "$new/"
+  for f in "$CODE_DIR"/bin/*; do
+    [[ -f "$f" ]] && as_root install -m 755 -o root -g root "$f" "$new/bin/"
+  done
+  for f in "$CODE_DIR"/bin/lib/*.sh; do
+    as_root install -m 644 -o root -g root "$f" "$new/bin/lib/"
+  done
+  as_root install -m 644 -o root -g root "$CODE_DIR/config/kit.conf" "$new/config/"
+  as_root install -m 644 -o root -g root "$loc" "$new/.kit-location"
+  rm -f -- "$loc"
+  if [[ -d "$CODE_DEST" ]]; then as_root mv -T -- "$CODE_DEST" "$old"; fi
+  as_root mv -T -- "$new" "$CODE_DEST"
+  as_root rm -rf -- "$old"
+  msg "deployed code to $CODE_DEST"
+}
+
+install_units() {
+  local unit
+  lock_code_update
+  deploy_code
+  for unit in "${UNITS[@]}"; do
+    [[ -f "$KIT_DIR/systemd/$unit" ]] || die "missing $KIT_DIR/systemd/$unit"
+    sed -e "s|@KIT_DIR@|$KIT_DIR|g" -e "s|@CODE_DEST@|$CODE_DEST|g" -e "s|@REAL_USER@|$(real_user)|g" \
+      "$KIT_DIR/systemd/$unit" \
+      | as_root tee "/etc/systemd/system/$unit" >/dev/null
+  done
+  if grep -qE '@KIT_DIR@|@CODE_DEST@|@REAL_USER@' /etc/systemd/system/linux-backup.service; then
+    die "unsubstituted placeholder remains in /etc/systemd/system/linux-backup.service"
+  fi
+  as_root systemctl daemon-reload
+  flock -u 9
+  exec 9>&-
+  as_root systemctl enable --now linux-backup.timer
+  systemctl list-timers linux-backup.timer
+  link_commands
+}
+
+COMMANDS=(backup-now restore-now bin/backup-usb)
+
+link_commands() {
+  local cmd
+  as_root mkdir -p /usr/local/bin
+  for cmd in "${COMMANDS[@]}"; do
+    as_root ln -sfn "$CODE_DEST/$cmd" "/usr/local/bin/${cmd##*/}"
+  done
+  msg "linked ${COMMANDS[*]} into /usr/local/bin"
+}
+
+uninstall_units() {
+  lock_code_update
+  as_root systemctl disable --now linux-backup.timer 2>/dev/null || true
+  local unit
+  for unit in "${UNITS[@]}"; do
+    as_root rm -f "/etc/systemd/system/$unit"
+  done
+  for unit in "${COMMANDS[@]}"; do
+    [[ "$(readlink "/usr/local/bin/${unit##*/}")" == "$CODE_DEST/$unit" ]] && as_root rm -f "/usr/local/bin/${unit##*/}"
+  done
+  as_root rm -rf -- "$CODE_DEST"
+  as_root systemctl daemon-reload
+  msg "linux-backup timer uninstalled"
+}
+
+lock_code_update() {
+  exec 9>"$KIT_DIR/.backup-now.lock" || die "cannot open backup lock"
+  flock -n 9 || die "backup, export or another code update is active"
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --uninstall) rerun_as_root "$@"; uninstall_units ;;
+  "") rerun_as_root "$@"; install_units ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git shellcheck gitleaks
+      - uses: actions/checkout@v7
+      - name: ShellCheck
+        run: find backup-now restore-now bin tests -type f -exec shellcheck -x -S warning {} +
+      - name: Scan for secrets
+        run: gitleaks dir . --redact
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    # A disposable Arch system. The tmpfs stands in for a second drive.
+    container:
+      image: archlinux:latest
+      options: --tmpfs /mnt/data
+    steps:
+      - uses: actions/checkout@v7
+      - name: Back up, restore, verify, then damage the repository
+        run: bash tests/e2e.sh

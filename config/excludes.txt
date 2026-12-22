@@ -1,0 +1,63 @@
+# restic exclude patterns for backup-now.
+#
+# Scope: everything needed to rebuild this system on another machine. Left out:
+# trees a package manager can reinstall, caches, and runtime state.
+#
+# No "!" negation on purpose. Once restic excludes a folder it does not descend
+# into it, so a deeper negation never fires, and negating a folder brings back
+# the whole subtree. Every line here stands on its own.
+
+# --- Removable media, runtime and snapshot filesystems ---
+# --one-file-system already skips most of these. They are listed so that a layout
+# change cannot pull a swap file or every snapshot into the backup.
+/media/**
+/run/**
+/dev/**
+/proc/**
+/sys/**
+/tmp/**
+/var/tmp/**
+/swap/**
+/.snapshots/**
+/home/.snapshots/**
+/lost+found
+
+# --- Reinstalled from the package manifests ---
+# /usr/local is not listed: it holds hand-installed files and is restored.
+/usr/bin/**
+/usr/include/**
+/usr/lib/**
+/usr/lib32/**
+/usr/share/**
+/usr/src/**
+/opt/**
+/var/cache/**
+/var/lib/flatpak/**
+/var/lib/pacman/sync/**
+/var/lib/plocate/**
+/var/lib/systemd/coredump/**
+/var/lib/restore-now/**
+
+# --- Caches ---
+/root/.cache/**
+/home/*/.cache/**
+/home/*/.npm/_cacache/**
+/home/*/.cargo/registry/cache/**
+/home/*/.gradle/caches/**
+/home/*/.m2/repository/**
+/home/*/.var/app/*/cache/**
+/home/*/.config/*/Cache/**
+/home/*/.config/*/Code Cache/**
+/home/*/.config/*/GPUCache/**
+/home/*/.config/*/*/Service Worker/CacheStorage/**
+
+# --- Generated dependency folders ---
+# dist/, build/ and target/ are not listed: they would also match a folder
+# somebody named "build" and filled by hand.
+/home/*/**/node_modules/**
+/home/*/**/__pycache__/**
+/home/*/**/.pytest_cache/**
+
+# --- Trash and thumbnails ---
+/home/*/.local/share/Trash/**
+/home/*/.thumbnails/**

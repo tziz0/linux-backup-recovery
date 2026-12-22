@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+usage() {
+  cat <<'EOF'
+Copy this kit, its repository and password into DEST, then check the copy.
+
+  bin/export-kit DEST
+  bin/export-kit DEST.tar
+
+DEST is the kit folder itself, for example /path/to/usb/linux-backup-recovery,
+on an ext4 or btrfs drive. It must be empty or an earlier export of this
+repository. Updates keep files that exist only at DEST.
+
+DEST.tar writes one archive instead, for exFAT or NTFS drives that cannot keep
+Unix permissions, for example /path/to/usb/backup-kit.tar. The source
+repository is checked first and the finished archive is compared with the kit.
+An older archive is replaced only after the new one is verified.
+
+Run with the same permissions as backup-now.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[[ $# == 1 && -n "$1" ]] || { usage >&2; exit 2; }
+
+for tool in restic jq flock realpath sync tar findmnt; do
+  command -v "$tool" >/dev/null 2>&1 || die "missing required command: $tool"
+done
+
+umask 077
+DEST="$(realpath -m -- "$1")" || die "cannot resolve destination: $1"
+REPO_REAL="$(realpath -e -- "$REPO_DIR")" || die "missing repository: $REPO_DIR"
+# Always export the password beside the repository, not an environment override.
+PASS_FILE="$KIT_DIR/restic-password.txt"
+[[ -f "$PASS_FILE" ]] || die "missing kit password file: $PASS_FILE"
+# A linked password would be exported as a link to a file the new laptop lacks.
+[[ ! -L "$PASS_FILE" ]] || die "$PASS_FILE is a link; replace it with the password file itself"
+[[ -f "$REPO_DIR/config" ]] || die "missing repository config: $REPO_DIR/config"
+case "$DEST/" in
+  "$KIT_DIR/"*|"$REPO_REAL/"*) die "destination must be outside this kit and its repository" ;;
+esac
+case "$KIT_DIR/" in "$DEST/"*) die "destination must not contain the source kit" ;; esac
+case "$REPO_REAL/" in "$DEST/"*) die "destination must not contain the source repository" ;; esac
+
+# The same nonblocking lock as backup-now, held through sync and verification.
+RUN_LOCK="$KIT_DIR/.backup-now.lock"
+exec 9>"$RUN_LOCK" || die "cannot open $RUN_LOCK; run export-kit with the same permissions as backup-now"
+flock -n 9 || die "backup, mirror, verification or export already active"
+
+repo_id() {
+  restic --no-lock --no-cache -r "$1" -p "$2" cat config --json | jq -er '.id // empty'
+}
+
+src_id="$(repo_id "$REPO_DIR" "$PASS_FILE")" || die "cannot read source repository id; check the repository and password"
+
+# Filesystem of DEST, or of its nearest existing parent.
+dest_fstype() {
+  local p="$1"
+  while [[ ! -e "$p" ]]; do p="$(dirname -- "$p")"; done
+  findmnt -no FSTYPE -T "$p"
+}
+fstype="$(dest_fstype "$DEST")" || die "cannot find the filesystem of $DEST"
+
+if [[ "$DEST" == *.tar ]]; then
+  case "$fstype" in
+    vfat|msdos) die "$DEST is on FAT32, which cannot hold files over 4 GiB; use an exFAT, NTFS, ext4 or btrfs drive" ;;
+  esac
+  [[ ! -e "$DEST" || -f "$DEST" ]] || die "destination is not a regular file: $DEST"
+  # tar would store only the link, not the repository behind it.
+  [[ ! -L "$REPO_DIR" ]] || die "$REPO_DIR is a link; export to a folder on an ext4 or btrfs drive instead"
+  name="${KIT_DIR##*/}"
+  parent="$(dirname -- "$DEST")"
+  [[ -d "$parent" ]] || die "missing folder: $parent; mount the drive or create the folder first"
+  need="$(du -sb --exclude=restic-cache "$KIT_DIR" | cut -f1)"
+  avail="$(df -B1 --output=avail -- "$parent" | tail -n 1)"
+  # The old archive stays until the new one is verified, so both must fit.
+  (( avail > need + 64 * 1024 * 1024 )) || \
+    die "$parent has $((avail >> 30)) GiB free, the kit needs $((need >> 30)) GiB; move or delete an older export there first"
+  msg "checking source repository"
+  restic --no-cache -r "$REPO_DIR" -p "$PASS_FILE" check || die "source repository check failed; fix it before exporting"
+  # A fresh name per run: tar must never write through an existing file or link.
+  partial="$(mktemp -p "$parent" "${DEST##*/}.partial.XXXXXX")" || die "cannot create a temporary file in $parent"
+  trap 'rm -f -- "$partial"' EXIT
+  msg "writing $DEST"
+  tar -C "${KIT_DIR%/*}" --exclude="$name/.backup-now.lock" --exclude="$name/restic-cache" \
+    --exclude="$name/restic-repo/locks/*" -cf "$partial" "$name" || die "archive write failed: $partial"
+  msg "syncing archive"
+  sync -- "$partial" || die "sync failed; archive is incomplete"
+  msg "comparing archive with the kit"
+  tar -C "${KIT_DIR%/*}" -df "$partial" || die "archive differs from the kit; do not use it"
+  # Under sudo the archive would stay root-only on ext4 or btrfs; hand it to the kit owner.
+  if (( EUID == 0 )); then
+    chown -- "$(real_user):$(real_group)" "$partial" || warn "could not give $DEST to $(real_user); read it with sudo"
+  fi
+  mv -f -- "$partial" "$DEST" || die "cannot move the verified archive to $DEST"
+  sync -- "$parent" || die "sync failed after rename"
+  msg "export verified: $DEST"
+  exit 0
+fi
+
+case "$fstype" in
+  vfat|msdos|exfat|ntfs|ntfs3|fuseblk)
+    die "$DEST is on $fstype, which cannot keep Unix permissions; export to an archive instead: $DEST.tar" ;;
+esac
+[[ ! -e "$DEST" || -d "$DEST" ]] || die "destination is not a directory: $DEST"
+mkdir -p -- "$DEST" || die "cannot create destination: $DEST"
+# Do not follow links in an older export while overwriting files with cp -a.
+links="$(find "$DEST" -type l -print -quit)" || die "cannot inspect destination: $DEST"
+[[ -z "$links" ]] || die "destination contains a symbolic link: $links; use an empty directory"
+existing="$(find "$DEST" -mindepth 1 -maxdepth 1 -print -quit)" || die "cannot inspect destination: $DEST"
+if [[ -n "$existing" ]]; then
+  [[ -f "$DEST/restic-repo/config" && -f "$DEST/restic-password.txt" ]] || \
+    die "destination is not an existing export of this kit; use an empty directory: $DEST"
+  dst_id="$(repo_id "$DEST/restic-repo" "$DEST/restic-password.txt")" || \
+    die "cannot read destination repository id; refusing to overwrite $DEST"
+  [[ "$src_id" == "$dst_id" ]] || die "destination holds a different repository ($dst_id, source $src_id); use another directory"
+fi
+
+msg "exporting kit to $DEST"
+if command -v rsync >/dev/null 2>&1; then
+  rsync -a --exclude='/.backup-now.lock' --exclude='/restic-cache' \
+    --exclude='/restic-repo' "$KIT_DIR/" "$DEST/" || die "kit copy failed: $DEST"
+  mkdir -p -- "$DEST/restic-repo" || die "cannot create copied repository directory"
+  rsync -a --exclude='/locks' "$REPO_DIR/" "$DEST/restic-repo/" || die "repository copy failed: $DEST/restic-repo"
+else
+  shopt -s dotglob nullglob
+  copy_item() {
+    local src="$1" parent="$2" file target
+    # cp -a preserves restic and git objects as read-only. Allow overwriting
+    # only matching files, then let cp restore their source permissions.
+    if [[ -d "$src" && ! -L "$src" ]]; then
+      while IFS= read -r -d '' file; do
+        target="$parent/${src##*/}/${file#"$src"/}"
+        if [[ -f "$target" && ! -w "$target" ]]; then
+          chmod u+w -- "$target" || return 1
+        fi
+      done < <(find "$src" -type f -print0)
+    elif [[ -f "$parent/${src##*/}" && ! -w "$parent/${src##*/}" ]]; then
+      chmod u+w -- "$parent/${src##*/}" || return 1
+    fi
+    cp -a -- "$src" "$parent/"
+  }
+  for item in "$KIT_DIR"/*; do
+    case "${item##*/}" in .backup-now.lock|restic-cache|restic-repo) continue ;; esac
+    copy_item "$item" "$DEST" || die "kit copy failed: $item"
+  done
+  mkdir -p -- "$DEST/restic-repo" || die "cannot create copied repository directory"
+  for item in "$REPO_DIR"/*; do
+    [[ "${item##*/}" == locks ]] && continue
+    copy_item "$item" "$DEST/restic-repo" || die "repository copy failed: $item"
+  done
+  chmod --reference="$KIT_DIR" -- "$DEST" || die "cannot preserve kit directory permissions"
+  chmod --reference="$REPO_DIR" -- "$DEST/restic-repo" || die "cannot preserve repository directory permissions"
+  if (( EUID == 0 )); then
+    chown --reference="$KIT_DIR" -- "$DEST" || die "cannot preserve kit directory owner"
+    chown --reference="$REPO_DIR" -- "$DEST/restic-repo" || die "cannot preserve repository directory owner"
+  fi
+fi
+
+msg "syncing exported kit"
+sync || die "sync failed; export is incomplete"
+msg "checking copied repository"
+restic --no-cache -r "$DEST/restic-repo" -p "$DEST/restic-password.txt" check || \
+  die "copied repository check failed; do not use this export for recovery"
+sync || die "sync failed after verification"
+msg "export verified: $DEST"

@@ -1,0 +1,766 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/bin/common.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/hardware.sh"
+
+usage() {
+  cat <<'EOF'
+Restore the newest system-state snapshot onto a fresh Arch-based install.
+
+  restore-now
+  restore-now --snapshot ID
+  restore-now --no-packages
+  restore-now --root DIR [--profile FILE] [--stage DIR]
+
+Run it from the account the backup was taken of; it asks for sudo itself.
+It installs the backed-up repositories and packages for this machine's CPU,
+merges system configuration, home, extra data and boot settings, and keeps
+this machine's own disks, accounts and hostname. Files that belong to other
+hardware go to /var/lib/restore-now/reference instead. Reboot afterwards.
+
+The restore runs as a system service, so closing the terminal or a crashing
+desktop session does not stop it. Its log is /var/lib/restore-now/restore-*.log.
+
+Flags:
+  --snapshot ID   restore this snapshot instead of the newest
+  --no-packages   skip repositories, packages and Flatpaks
+  --root DIR      restore into DIR instead of this system; commands that only
+                  apply to a running system go to DIR/var/lib/restore-now/plan.txt
+  --profile FILE  hardware traits that override detection (config/profiles/)
+  --stage DIR     where the snapshot is extracted (default: in the state dir)
+  -h, --help      print this usage and exit 0
+EOF
+}
+
+ORIG_ARGS=("$@")
+ROOT=""
+PROFILE=""
+SNAPSHOT=latest
+STAGE=""
+PACKAGES=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --root) ROOT="$(realpath -m -- "${2:?--root needs a directory}")"; shift ;;
+    --profile) PROFILE="$(realpath -m -- "${2:?--profile needs a file}")"; shift ;;
+    --snapshot) SNAPSHOT="${2:?--snapshot needs an id}"; shift ;;
+    --stage) STAGE="$(realpath -m -- "${2:?--stage needs a directory}")"; shift ;;
+    --no-packages) PACKAGES=0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ "$ROOT" == / ]] && die "--root / is this system; run restore-now without --root"
+
+rerun_as_root "${ORIG_ARGS[@]}"
+
+unset LC_ALL
+export LC_COLLATE=C
+T="$ROOT"
+STATE="$T/var/lib/restore-now"
+REF="$STATE/reference"
+PLAN="$STATE/plan.txt"
+STAGE="${STAGE:-$STATE/stage}"
+APPLY="$STAGE.apply"
+STAMP="$(date +%Y%m%d-%H%M%S).$$"
+LOG="${RESTORE_NOW_LOG:-$STATE/restore-$STAMP.log}"
+STATUS_FILE="${RESTORE_NOW_STATUS_FILE:-$STATE/exit-status.$STAMP.$$}"
+SUDOERS_TMP=/etc/sudoers.d/zz-restore-now
+SELF="$CODE_DIR/restore-now"
+
+TARGET_USER="${SUDO_USER:-}"
+[[ -n "$TARGET_USER" && "$TARGET_USER" != root ]] || \
+  die "run restore-now from the account being restored, not as root"
+
+FAILED=()
+
+fail() { warn "$1"; FAILED+=("$1"); }
+
+# Run one restore step; a failure is recorded and the restore carries on.
+step() {
+  local desc="$1"
+  shift
+  msg "== $desc"
+  "$@" && return 0
+  fail "step failed: $desc"
+  return 0
+}
+
+# A command that changes the running system. With --root it goes to plan.txt.
+run_live() {
+  local desc="$1"
+  shift
+  if [[ -n "$ROOT" ]]; then
+    { printf '# %s\n' "$desc"; printf '%q ' "$@"; printf '\n'; } >>"$PLAN"
+    return 0
+  fi
+  msg "$desc"
+  "$@" && return 0
+  fail "$desc"
+  return 1
+}
+
+plan() { printf '# %s\n' "$*" >>"$PLAN"; }
+
+rst() {
+  RESTIC_REPOSITORY="$REPO_DIR" RESTIC_PASSWORD_FILE="$PASS_FILE" \
+    RESTIC_CACHE_DIR="$STATE/restic-cache" restic --no-lock "$@"
+}
+
+# A manifest the backup did not write (no Flatpak there, say) reads as empty.
+clean_manifest() { [[ -f "$1" ]] || return 0; sed '/^\$/d;/^$/d' "$1"; }
+
+as_user() {
+  local uid
+  uid="$(id -u "$BACKUP_USER")"
+  sudo -u "$BACKUP_USER" -H env XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
+repo_id() { RESTIC_PASSWORD_FILE="$PASS_FILE" restic --no-lock -r "$1" cat config --json | jq -er '.id // empty'; }
+
+make_state_dir() {
+  [[ -d "$STATE" ]] && return 0
+  mkdir -p "$(dirname "$STATE")"
+  # Its own btrfs subvolume, so snapper and snap-pac snapshots taken during the
+  # restore neither pin the staged copy nor keep the secrets in it.
+  if [[ "$(stat -f -c %T "$(dirname "$STATE")")" == btrfs ]]; then
+    btrfs subvolume create "$STATE" >/dev/null
+  else
+    mkdir "$STATE"
+  fi
+  chmod 700 "$STATE"
+}
+
+# The kit copy on the data drive has no password file; ask once and keep it
+# in the root-only state dir until the restore ends.
+ensure_password() {
+  [[ -f "$PASS_FILE" ]] && return 0
+  [[ -r /dev/tty ]] || die "no restic password file at $PASS_FILE and no terminal to ask on"
+  local pass try
+  PASS_FILE="$STATE/restic-password.txt"
+  for try in 1 2 3; do
+    read -rsp "restic repository password: " pass </dev/tty
+    printf '\n' >/dev/tty
+    (umask 077; printf '%s\n' "$pass" >"$PASS_FILE")
+    rst cat config >/dev/null && return 0
+    warn "could not open the repository ($try of 3); check the password, repository path and completeness"
+  done
+  rm -f "$PASS_FILE"
+  die "could not open the repository at $REPO_DIR"
+}
+
+resolve_snapshot() {
+  if [[ "$SNAPSHOT" == latest ]]; then
+    rst snapshots --tag system-state --json | jq -r 'sort_by(.time)[-1].id // empty'
+  else
+    rst snapshots --json "$SNAPSHOT" | jq -r '.[0].id // empty'
+  fi
+}
+
+# Keep repository-read failures separate from a successful listing with no home.
+check_snapshot_home() (
+  local listing errors rc=0
+  listing="$(mktemp "$STATE/snapshot-ls.XXXXXX")" || die "cannot create snapshot listing file"
+  trap 'rm -f -- "$listing" "${errors:-}"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  errors="$(mktemp "$STATE/snapshot-ls-errors.XXXXXX")" || die "cannot create restic error file"
+  rst ls --json "$SNAP_ID" "/home/$TARGET_USER" >"$listing" 2>"$errors" || rc=$?
+  if ((rc != 0)); then
+    die "cannot read snapshot ${SNAP_ID:0:8} (restic exit $rc): $(cat "$errors")
+Check the repository path, password and whether the kit's restic-repo/ was copied completely."
+  fi
+  if jq -se --arg p "/home/$TARGET_USER" 'any(.[]; .path == $p)' "$listing" >/dev/null; then
+    return 0
+  else
+    rc=$?
+  fi
+  ((rc == 1)) || die "cannot parse the listing for snapshot ${SNAP_ID:0:8} (jq exit $rc)"
+  die "snapshot ${SNAP_ID:0:8} has no /home/$TARGET_USER; run restore-now from the account that was backed up"
+)
+
+# Live restores run detached so a dying terminal or desktop session cannot cut
+# them off halfway. This process only shows the log.
+detach_and_follow() {
+  local unit="restore-now-$STAMP" state tail_pid args=(--snapshot "$SNAP_ID" --stage "$STAGE")
+  [[ -z "$PROFILE" ]] || args+=(--profile "$PROFILE")
+  ((PACKAGES)) || args+=(--no-packages)
+  : >"$LOG"
+  rm -f "$STATUS_FILE"
+  systemd-run --quiet --collect --unit="$unit" \
+    --setenv=RESTORE_NOW_DETACHED=1 --setenv=RESTORE_NOW_LOG="$LOG" \
+    --setenv=RESTORE_NOW_STATUS_FILE="$STATUS_FILE" \
+    --setenv=SUDO_USER="$TARGET_USER" --setenv=RESTIC_PASSWORD_FILE="$PASS_FILE" \
+    --setenv=HOME=/root \
+    /bin/bash -c 'exec "$@" >>"$RESTORE_NOW_LOG" 2>&1' restore-now \
+    /bin/bash "$SELF" "${args[@]}" \
+    || die "could not start the restore service"
+  msg "restoring in the background as $unit"
+  msg "log: $LOG (Ctrl+C stops watching, not the restore)"
+  tail -n +1 -F "$LOG" 2>/dev/null &
+  tail_pid=$!
+  trap 'kill "$tail_pid" 2>/dev/null; printf "\nstill restoring; follow with: sudo tail -f %s\n" "$LOG"; exit 130' INT
+  while state="$(systemctl show -P ActiveState "$unit" 2>/dev/null)" \
+        && [[ "$state" == active || "$state" == activating || "$state" == deactivating ]]; do
+    sleep 2
+  done
+  sleep 1
+  kill "$tail_pid" 2>/dev/null || true
+  wait "$tail_pid" 2>/dev/null || true
+  exit "$(cat "$STATUS_FILE" 2>/dev/null || echo 1)"
+}
+
+on_exit() {
+  local status=$?
+  trap - EXIT
+  rm -f "$SUDOERS_TMP"
+  [[ "$PASS_FILE" == "$STATE/restic-password.txt" ]] && rm -f "$PASS_FILE"
+  [[ -n "${RESTORE_NOW_DETACHED:-}" ]] && printf '%s\n' "$status" >"$STATUS_FILE"
+  exit "$status"
+}
+
+stage_snapshot() {
+  local marker="$STAGE/.restore-stage-complete" tmp="$STAGE.tmp" includes size avail
+  if grep -qsx "snapshot=$SNAP_ID" "$marker"; then
+    msg "using the staged copy of $SNAP_ID in $STAGE"
+    return 0
+  fi
+  includes="$STATE/stage-includes.txt"
+  { printf '%s\n' /home /mnt; conf_lines "$SYSTEM_PATHS"; } | sort -u >"$includes"
+  # Twice the snapshot: once staged, once restored onto the system.
+  size="$(rst stats "$SNAP_ID" --mode restore-size --json | jq -r '.total_size')"
+  mkdir -p "$(dirname "$STAGE")"
+  avail="$(( $(df -k --output=avail "$(dirname "$STAGE")" | tail -n 1) * 1024 ))"
+  (( avail > 2 * size + 2 * 1024 ** 3 )) || \
+    die "need $(( (2 * size) / 1024 ** 3 + 2 )) GiB free under $(dirname "$STAGE"), have $(( avail / 1024 ** 3 )) GiB"
+  rm -rf -- "$tmp" "$STAGE"
+  msg "extracting snapshot ${SNAP_ID:0:8} ($(( size / 1024 ** 2 )) MiB) to $STAGE"
+  rst restore "$SNAP_ID" --verify --include-file "$includes" --target "$tmp"
+  mv -- "$tmp" "$STAGE"
+  printf 'snapshot=%s\n' "$SNAP_ID" >"$marker"
+}
+
+# Manifests of the backup run that made this snapshot, from the kit inside it.
+read_manifests() {
+  local kp
+  kp="$(find "$STAGE/home" "$STAGE/root" -maxdepth 8 -path '*/manifests/*-kit-path.txt' 2>/dev/null \
+        | awk -F/ '{print $NF "\t" $0}' | sort | tail -n 1 | cut -f2)"
+  [[ -n "$kp" ]] || die "snapshot ${SNAP_ID:0:8} has no kit manifests; take a new backup with backup-now first"
+  MDIR="$(dirname "$kp")"
+  MSTAMP="$(basename "$kp" -kit-path.txt)"
+  KITPATH="$(head -n 1 "$kp")"
+  read -r BACKUP_UID BACKUP_USER BACKUP_GID < <(
+    sed -nE 's/^uid=([0-9]+)\(([^)]+)\) gid=([0-9]+).*/\1 \2 \3/p' "$(mf user-groups)")
+  [[ -n "${BACKUP_USER:-}" ]] || die "cannot read the backup user from $(mf user-groups)"
+  [[ "$TARGET_USER" == "$BACKUP_USER" ]] || \
+    die "the backup is of user $BACKUP_USER; log in as $BACKUP_USER and run restore-now again"
+}
+
+mf() { printf '%s/%s-%s.txt\n' "$MDIR" "$MSTAMP" "$1"; }
+
+detect_traits() {
+  local model dev
+  hw_detect
+  [[ -n "$PROFILE" ]] && hw_load_profile "$PROFILE"
+  DATA_FSTAB="$(awk -v m="$DATA_MOUNT" '$1 !~ /^#/ && $2 == m' "$STAGE/etc/fstab" 2>/dev/null | head -n 1)"
+  if [[ -z "${HW[same_model]+x}" ]]; then
+    model="$(sed -n 's/^model=//p' "$(mf hardware-profile)")"
+    HW[same_model]=0
+    [[ -n "$model" && "$model" == "${HW[model]}" ]] && HW[same_model]=1
+  fi
+  if [[ -z "${HW[data_drive]+x}" ]]; then
+    HW[data_drive]=0
+    dev="$(awk '{print $1}' <<<"$DATA_FSTAB")"
+    case "$dev" in
+      UUID=*) dev="/dev/disk/by-uuid/${dev#UUID=}" ;;
+      PARTUUID=*) dev="/dev/disk/by-partuuid/${dev#PARTUUID=}" ;;
+      LABEL=*) dev="/dev/disk/by-label/${dev#LABEL=}" ;;
+    esac
+    [[ -n "$dev" && -e "$dev" ]] && HW[data_drive]=1
+  fi
+  hw_write >"$STATE/hardware"
+  printf '%s\n' "$BACKUP_USER" >"$STATE/user"
+  msg "target: $(hw_write | grep -vE '^model=' | paste -sd' ')"
+}
+
+# A hard-linked copy of the stage with everything that must not reach this
+# machine taken out, so every later step can copy whole trees.
+build_apply() {
+  local glob m rel file re prefix tmp tuid tgid
+  rm -rf -- "$APPLY" "$REF"
+  cp -al -- "$STAGE" "$APPLY"
+  rm -f -- "$APPLY/.restore-stage-complete"
+  mkdir -p "$REF"
+  # Unmodified package files under /etc: this machine's packages provide them.
+  awk -v p="$APPLY" '{print p $0}' "$(mf etc-package-pristine)" | xargs -d '\n' rm -f --
+  # Paths whose hardware-rules.txt condition fails here go to the reference tree.
+  while IFS= read -r glob; do
+    while IFS= read -r m; do
+      rel="${m#"$APPLY"}"
+      mkdir -p "$REF$(dirname -- "$rel")"
+      # An earlier rule may already have moved something inside this directory.
+      if [[ -d "$REF$rel" && -d "$m" && ! -L "$m" ]]; then
+        cp -a -- "$m/." "$REF$rel/" && rm -rf -- "$m"
+      else
+        mv -- "$m" "$REF$rel"
+      fi
+    done < <(compgen -G "$APPLY$glob" || true)
+  done < <(hw_failing path "/home/$BACKUP_USER")
+  # Lines that fail here are commented out; the original goes to the reference tree.
+  while read -r file re; do
+    [[ -f "$APPLY$file" ]] && grep -qE -- "$re" "$APPLY$file" || continue
+    case "$file" in *.lua) prefix='-- ' ;; *) prefix='# ' ;; esac
+    mkdir -p "$REF$(dirname -- "$file")"
+    cp -a -- "$APPLY$file" "$REF$file"
+    tmp="$APPLY$file.restore-now"
+    RE="$re" P="$prefix" awk '$0 ~ ENVIRON["RE"] { print ENVIRON["P"] $0; next } { print }' "$APPLY$file" >"$tmp"
+    chown --reference="$APPLY$file" "$tmp"
+    chmod --reference="$APPLY$file" "$tmp"
+    mv -f -- "$tmp" "$APPLY$file"
+  done < <(hw_failing line "/home/$BACKUP_USER")
+  # A fresh install gives the first user uid 1000, as before; if not, follow it.
+  OWNER="$BACKUP_UID:$BACKUP_GID"
+  if [[ -z "$ROOT" ]]; then
+    tuid="$(id -u "$BACKUP_USER")"
+    tgid="$(id -g "$BACKUP_USER")"
+    OWNER="$tuid:$tgid"
+    if [[ "$tuid" != "$BACKUP_UID" ]]; then
+      msg "file owner uid $BACKUP_UID becomes $tuid"
+      find "$APPLY" -xdev -uid "$BACKUP_UID" -exec chown -h "$tuid" {} +
+    fi
+    if [[ "$tgid" != "$BACKUP_GID" ]]; then
+      find "$APPLY" -xdev -gid "$BACKUP_GID" -exec chgrp -h "$tgid" {} +
+    fi
+  fi
+  msg "withheld for this machine: $(find "$REF" -mindepth 1 \( -type f -o -type l \) | wc -l) files, kept in $REF"
+}
+
+# Copy one path from the apply tree onto the target, merging directories.
+copy_path() {
+  local path="$1" src="$APPLY$1"
+  shift
+  [[ -e "$src" || -L "$src" ]] || return 0
+  if [[ -d "$src" && ! -L "$src" ]]; then
+    mkdir -p "$T$path" && rsync -aAXH --numeric-ids "$@" "$src/" "$T$path/"
+  else
+    mkdir -p "$T${path%/*}" && rsync -aAXH --numeric-ids "$@" "$src" "$T${path%/*}/"
+  fi
+}
+
+backup_repos() { clean_manifest "$(mf pacman-repos)"; }
+# grep reads to the end here: with -q it stops at the first match, and under
+# pipefail the writer's SIGPIPE could turn a match into a failure.
+has_repo() { backup_repos | grep -xE "$1" >/dev/null; }
+
+# pacman.conf from this machine's own, with the backup's CachyOS and
+# Chaotic-AUR repositories. Phase 1 points straight at one server, for
+# installing the keyrings and mirrorlists; phase 2 uses the mirrorlists and
+# adds the CachyOS repositories built for this CPU.
+pacman_conf() {
+  local phase="$1" seed="$2" pre="" post="" suffix="" list r
+  if has_repo 'cachyos.*'; then
+    if [[ "$phase" == 1 ]]; then
+      pre=$'[cachyos]\nServer = https://mirror.cachyos.org/repo/$arch/$repo\n\n'
+    else
+      if [[ "${HW[znver4]}" == 1 ]]; then suffix=znver4
+      elif [[ "${HW[isa]}" == v4 || "${HW[isa]}" == v3 ]]; then suffix="${HW[isa]}"
+      fi
+      list=/etc/pacman.d/cachyos-v4-mirrorlist
+      [[ "$suffix" == v3 ]] && list=/etc/pacman.d/cachyos-v3-mirrorlist
+      if [[ -n "$suffix" ]]; then
+        for r in "cachyos-$suffix" "cachyos-core-$suffix" "cachyos-extra-$suffix"; do
+          pre+="[$r]"$'\n'"Include = $list"$'\n\n'
+        done
+      fi
+      pre+=$'[cachyos]\nInclude = /etc/pacman.d/cachyos-mirrorlist\n\n'
+    fi
+  fi
+  if has_repo chaotic-aur; then
+    if [[ "$phase" == 1 ]]; then
+      post=$'\n[chaotic-aur]\nServer = https://cdn-mirror.chaotic.cx/$repo/$arch\n'
+    else
+      post=$'\n[chaotic-aur]\nInclude = /etc/pacman.d/chaotic-mirrorlist\n'
+    fi
+  fi
+  PRE="$pre" POST="$post" awk '
+    /^\[/ { skip = ($0 ~ /^\[(cachyos[^]]*|chaotic-aur)\]/) }
+    /^\[core\]/ && !done { printf "%s", ENVIRON["PRE"]; done = 1 }
+    !skip { print }
+    END { printf "%s", ENVIRON["POST"] }' "$seed"
+}
+
+setup_repositories() {
+  local conf="$T/etc/pacman.conf" seed="$STATE/pacman.conf.before" id r pkgs=()
+  [[ -f "$conf" ]] || { warn "no $conf"; return 1; }
+  [[ -f "$seed" ]] || cp -a -- "$conf" "$seed" || return 1
+  has_repo 'cachyos.*' && pkgs+=(cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist cachyos-v4-mirrorlist pacman)
+  has_repo chaotic-aur && pkgs+=(chaotic-keyring chaotic-mirrorlist)
+  if ((${#pkgs[@]} > 0)); then
+    if [[ -s "$(mf pacman-keys)" ]]; then
+      run_live "import the repositories' signing keys" pacman-key --add "$(mf pacman-keys)" || return 1
+      while read -r id; do
+        run_live "trust key $id" pacman-key --lsign-key "$id" || return 1
+      done <"$(mf pacman-key-ids)"
+    fi
+    pacman_conf 1 "$seed" >"$STATE/pacman.conf.phase1" || return 1
+    cp -- "$STATE/pacman.conf.phase1" "$conf" || return 1
+    run_live "install repository keyrings and mirrorlists" \
+      pacman -Syu --needed --noconfirm --ask 4 "${pkgs[@]}" || return 1
+  fi
+  pacman_conf 2 "$seed" >"$conf.restore-now" && mv -f -- "$conf.restore-now" "$conf" || return 1
+  run_live "switch to the repositories for this CPU" pacman -Syu --noconfirm --ask 4 || return 1
+  while read -r r; do
+    grep -qxF "[$r]" "$conf" || fail "repository [$r] from the backup is not set up here; add it by hand"
+  done < <(backup_repos | grep -vxE 'core|extra|multilib|cachyos.*|chaotic-aur|[a-z]+-testing')
+  return 0
+}
+
+install_native() {
+  local all="$STATE/packages-native-all.txt" keep="$STATE/packages-native.txt" \
+        skip="$STATE/packages-skipped.txt" avail="$STATE/packages-available.txt" \
+        absent="$STATE/packages-unavailable.txt" failed="$STATE/packages-failed.txt" pkgs=() pkg
+  clean_manifest "$(mf pacman-native-explicit)" | sort -u >"$all"
+  hw_split_packages "$all" "$keep" "$skip"
+  msg "$(wc -l <"$keep") packages to install, $(wc -l <"$skip") skipped for this hardware ($skip)"
+  if [[ -n "$ROOT" ]]; then
+    plan "pacman -S --needed --noconfirm --ask 4 <the packages in $keep that the repositories have>"
+    return 0
+  fi
+  pacman -Slq | sort -u >"$avail" || return 1
+  comm -23 "$keep" "$avail" >"$absent"
+  mapfile -t pkgs < <(comm -12 "$keep" "$avail")
+  : >"$failed"
+  if ((${#pkgs[@]} > 0)) && ! pacman -S --needed --noconfirm --ask 4 "${pkgs[@]}"; then
+    warn "batch install failed; installing one at a time"
+    for pkg in "${pkgs[@]}"; do
+      pacman -S --needed --noconfirm --ask 4 "$pkg" || printf '%s\n' "$pkg" >>"$failed"
+    done
+  fi
+  [[ -s "$absent" ]] && warn "$(wc -l <"$absent") packages are in no repository here: $absent"
+  [[ -s "$failed" ]] && warn "$(wc -l <"$failed") packages failed to install: $failed"
+  [[ ! -s "$absent" && ! -s "$failed" ]]
+}
+
+install_aur() {
+  local all="$STATE/packages-aur-all.txt" keep="$STATE/packages-aur.txt" \
+        skip="$STATE/packages-aur-skipped.txt" failed="$STATE/packages-aur-failed.txt" \
+        helper args=() pkgs=() pkg
+  clean_manifest "$(mf pacman-foreign-explicit)" | sort -u >"$all"
+  hw_split_packages "$all" "$keep" "$skip"
+  [[ -s "$keep" ]] || return 0
+  if [[ -n "$ROOT" ]]; then
+    plan "build from the AUR as $BACKUP_USER: $(paste -sd' ' "$keep")"
+    return 0
+  fi
+  if helper="$(command -v paru)"; then
+    args=(-S --needed --noconfirm --skipreview)
+  elif helper="$(command -v yay)"; then
+    args=(-S --needed --noconfirm --answerdiff None --answerclean None)
+  else
+    cp -- "$keep" "$failed"
+    warn "no AUR helper (paru or yay) installed; not built: $failed"
+    return 1
+  fi
+  # makepkg runs sudo pacman; allow that without a password for this run only.
+  printf '%s ALL=(root) NOPASSWD: /usr/bin/pacman\n' "$BACKUP_USER" >"$SUDOERS_TMP"
+  chmod 440 "$SUDOERS_TMP"
+  visudo -cqf "$SUDOERS_TMP" || { rm -f "$SUDOERS_TMP"; return 1; }
+  mapfile -t pkgs <"$keep"
+  : >"$failed"
+  if ! as_user "$helper" "${args[@]}" "${pkgs[@]}"; then
+    warn "batch AUR build failed; building one at a time"
+    for pkg in "${pkgs[@]}"; do
+      as_user "$helper" "${args[@]}" "$pkg" || printf '%s\n' "$pkg" >>"$failed"
+    done
+  fi
+  rm -f "$SUDOERS_TMP"
+  [[ -s "$failed" ]] && warn "$(wc -l <"$failed") AUR packages failed: $failed"
+  [[ ! -s "$failed" ]]
+}
+
+add_flatpak_remote() {
+  local scope="$1" name="$2" url="$3"
+  # Flathub-style repositories publish NAME.flatpakrepo, which carries the
+  # signing key; a bare repository URL does not.
+  if [[ "$scope" == user ]]; then
+    as_user flatpak remote-add --user --if-not-exists "$name" "${url%/}/$name.flatpakrepo" \
+      || as_user flatpak remote-add --user --if-not-exists "$name" "$url"
+  else
+    flatpak remote-add --system --if-not-exists "$name" "${url%/}/$name.flatpakrepo" \
+      || flatpak remote-add --system --if-not-exists "$name" "$url"
+  fi
+}
+
+install_flatpaks() {
+  local name url opts app origin branch rc=0
+  while read -r name url opts; do
+    [[ -n "${url:-}" ]] || continue
+    if [[ "${opts:-}" == *user* ]]; then
+      run_live "add Flatpak remote $name for $BACKUP_USER" add_flatpak_remote user "$name" "$url" || rc=1
+    else
+      run_live "add Flatpak remote $name" add_flatpak_remote system "$name" "$url" || rc=1
+    fi
+  done < <(clean_manifest "$(mf flatpak-remotes)")
+  while read -r app origin branch; do
+    [[ -n "${app:-}" ]] || continue
+    run_live "install Flatpak $app" flatpak install --system -y --noninteractive \
+      "${origin:-flathub}" "$app//${branch:-stable}" || rc=1
+  done < <(clean_manifest "$(mf flatpak-system-apps)")
+  while read -r app origin branch; do
+    [[ -n "${app:-}" ]] || continue
+    run_live "install Flatpak $app for $BACKUP_USER" as_user flatpak install --user -y --noninteractive \
+      "${origin:-flathub}" "$app//${branch:-stable}" || rc=1
+  done < <(clean_manifest "$(mf flatpak-user-apps)")
+  return "$rc"
+}
+
+apply_system() {
+  local path
+  # resolv.conf is restored last: it can point at a resolver that only starts
+  # after the reboot.
+  copy_path /etc --exclude=/resolv.conf || return 1
+  while IFS= read -r path; do
+    [[ "$path" == /etc ]] && continue
+    copy_path "$path" || return 1
+  done < <(conf_lines "$SYSTEM_PATHS")
+}
+
+# Hand-installed files under /usr that no package owns, archived by backup-now
+# in the kit's state folder. A file already on the target stays: its packages
+# or its installer made it. The list goes to the state dir for check-restore.
+apply_unowned_usr() {
+  local tar="$APPLY$KITPATH/state/unowned-usr.tar"
+  [[ -n "$KITPATH" && -f "$tar" ]] || return 0
+  tar -tf "$tar" | sed 's|^|/|' >"$STATE/unowned-usr.list" || return 1
+  mkdir -p "$T/" && tar -C "$T/" -xpf "$tar" --numeric-owner --skip-old-files
+}
+
+# /etc brings the home snapper config, but snapshots are never backed up, so
+# its subvolume has to be made here or `snapper -c home` fails.
+apply_home_snapshots() {
+  [[ -f "$T/etc/snapper/configs/home" && ! -e "$T/home/.snapshots" ]] || return 0
+  if btrfs subvolume show "$T/home" >/dev/null 2>&1 &&
+     btrfs subvolume create "$T/home/.snapshots" >/dev/null; then
+    chown "root:$BACKUP_USER" "$T/home/.snapshots"
+    chmod 750 "$T/home/.snapshots"
+  else
+    warn "/home is not a btrfs subvolume here; dropping the home snapper config"
+    rm -f "$T/etc/snapper/configs/home"
+    [[ -f "$T/etc/conf.d/snapper" ]] && sed -i -E '/^SNAPPER_CONFIGS=/ s/ ?\bhome\b//' "$T/etc/conf.d/snapper"
+  fi
+  return 0
+}
+
+apply_home() {
+  local src="$APPLY/home/$BACKUP_USER" dst="$T/home/$BACKUP_USER" d rel excl=() protect=()
+  [[ -d "$src" ]] || { warn "no /home/$BACKUP_USER in the snapshot"; return 1; }
+  # The kit this restore runs from, if it was copied into this home.
+  [[ "$KIT_DIR/" == "$dst/"* ]] && excl+=(--exclude="/${KIT_DIR#"$dst"/}/")
+  rsync -aAXH --numeric-ids "${excl[@]}" "$src/" "$dst/" || return 1
+  # Folders where a leftover default changes behaviour are made to match the
+  # backup exactly, except for files withheld for this hardware.
+  for d in .config/hypr .config/systemd/user .config/autostart .config/environment.d; do
+    [[ -d "$src/$d" ]] || continue
+    protect=()
+    while IFS= read -r rel; do
+      protect+=(--filter="P /$rel")
+    done < <(find "$REF/home/$BACKUP_USER/$d" -mindepth 1 -printf '%P\n' 2>/dev/null)
+    rsync -aAXH --numeric-ids --delete "${protect[@]}" "$src/$d/" "$dst/$d/" || return 1
+  done
+}
+
+apply_data() {
+  local src dst
+  if [[ "${HW[data_drive]}" == 1 ]]; then
+    [[ -n "$DATA_FSTAB" ]] || return 0
+    if [[ -n "$ROOT" ]]; then
+      plan "data drive present: add to /etc/fstab and mount: $DATA_FSTAB"
+      return 0
+    fi
+    if ! findmnt --fstab -n "$DATA_MOUNT" >/dev/null 2>&1; then
+      printf '%s\n' "$DATA_FSTAB" >>/etc/fstab || return 1
+      systemctl daemon-reload
+    fi
+    mkdir -p "$DATA_MOUNT"
+    mountpoint -q "$DATA_MOUNT" || mount "$DATA_MOUNT" || return 1
+    msg "data drive mounted at $DATA_MOUNT; its files are left as they are"
+    return 0
+  fi
+  for src in "$APPLY"/mnt/*/; do
+    src="${src%/}"
+    [[ -d "$src" ]] || continue
+    dst="$T/mnt/${src##*/}"
+    if [[ ! -e "$dst" ]]; then
+      mkdir -p "$T/mnt"
+      # A subvolume keeps this data out of the root filesystem's snapshots.
+      if [[ "$(stat -f -c %T "$T/mnt")" == btrfs ]]; then
+        btrfs subvolume create "$dst" >/dev/null || return 1
+      else
+        mkdir -p "$dst"
+      fi
+    fi
+    # --update: a newer file already on this machine wins.
+    rsync -aAXH --numeric-ids --update "$src/" "$dst/" || return 1
+    msg "extra data restored to $dst"
+  done
+}
+
+apply_groups() {
+  local g rc=0
+  for g in $(grep -oE 'groups=[^ ]+' "$(mf user-groups)" | grep -oE '\([^)]+\)' | tr -d '()'); do
+    [[ "$g" == "$BACKUP_USER" ]] && continue
+    if ! getent group "$g" >/dev/null; then
+      warn "group $g does not exist here; $BACKUP_USER not added to it"
+      continue
+    fi
+    run_live "add $BACKUP_USER to group $g" usermod -aG "$g" "$BACKUP_USER" || rc=1
+  done
+  return "$rc"
+}
+
+finish_system() {
+  if [[ -f "$APPLY/etc/locale.gen" ]]; then
+    run_live "generate locales" locale-gen || return 1
+  fi
+  run_live "reload systemd" systemctl daemon-reload
+}
+
+# BOOT_ORDER and the extra kernel arguments from the old machine, on top of
+# this machine's own boot settings. Arguments naming the old disks are left out.
+merge_limine() {
+  local cur="$T/etc/default/limine" old="$REF/etc/default/limine" new bo line
+  [[ -f "$cur" && -f "$old" ]] || return 0
+  new="$cur.restore-now"
+  bo="$(grep -E '^BOOT_ORDER=' "$old" | tail -n 1)"
+  if [[ -n "$bo" ]]; then grep -v '^BOOT_ORDER=' "$cur" >"$new"; else cp -- "$cur" "$new"; fi
+  while IFS= read -r line; do
+    grep -qxF -- "$line" "$new" || printf '%s\n' "$line" >>"$new"
+  done < <(grep -E '^KERNEL_CMDLINE\[' "$old" | grep -vE 'cryptdevice=|root=|rootflags=|resume')
+  [[ -n "$bo" ]] && printf '%s\n' "$bo" >>"$new"
+  chmod --reference="$cur" "$new" && mv -f -- "$new" "$cur" || return 1
+  run_live "rebuild the initramfs and boot entries" limine-update
+}
+
+# The kit, its repository and the backup timer, where the old machine had them.
+apply_kit() {
+  local dest="$T$KITPATH" src_repo need avail src_id dst_id
+  [[ -n "$KITPATH" ]] || return 0
+  if [[ "$(readlink -f -- "$KIT_DIR")" != "$(readlink -m -- "$dest")" ]]; then
+    mkdir -p "$dest"
+    rsync -a --exclude=/restic-repo --exclude=/restic-cache/ --exclude=/logs/ \
+      --exclude=/.run/ --exclude=/.backup-now.lock "$KIT_DIR/" "$dest/" || return 1
+    # A kit copied through a FAT or exFAT drive loses its execute bits.
+    chmod 755 "$dest/backup-now" "$dest/restore-now"
+    find "$dest/bin" -maxdepth 1 -type f -exec chmod 755 {} +
+    [[ -f "$dest/restic-password.txt" ]] || install -m 600 "$PASS_FILE" "$dest/restic-password.txt"
+    if [[ -z "$ROOT" ]]; then
+      src_repo="$(readlink -f -- "$REPO_DIR")"
+      if [[ ! -f "$dest/restic-repo/config" ]]; then
+        need="$(du -sk "$src_repo" | cut -f1)"
+        avail="$(df -k --output=avail "$dest" | tail -n 1)"
+        (( avail > need + 1024 * 1024 )) || { warn "no room to copy the repository to $dest/restic-repo"; return 1; }
+        msg "copying the repository to $dest/restic-repo"
+        rsync -a "$src_repo/" "$dest/restic-repo/" || return 1
+      else
+        src_id="$(repo_id "$src_repo")" || { warn "cannot read source repository id at $src_repo"; return 1; }
+        dst_id="$(repo_id "$dest/restic-repo")" || { warn "cannot read destination repository id at $dest/restic-repo"; return 1; }
+        if [[ "$src_id" != "$dst_id" ]]; then
+          warn "$dest/restic-repo is a different repository; left as it is"
+        fi
+      fi
+    fi
+    chown -R "$OWNER" "$dest" || return 1
+  fi
+  run_live "install the backup timer and the backup-now / restore-now commands" bash "$KITPATH/bin/install-timer"
+}
+
+apply_resolv() {
+  local src="$APPLY/etc/resolv.conf" dst="$T/etc/resolv.conf"
+  [[ -e "$src" || -L "$src" ]] || return 0
+  rm -f -- "$dst" && cp -a -- "$src" "$dst"
+}
+
+summary() {
+  local f
+  printf '\n'
+  if ((${#FAILED[@]} == 0)); then
+    msg "restore finished without problems"
+  else
+    msg "restore finished with ${#FAILED[@]} problem(s):"
+    printf '  - %s\n' "${FAILED[@]}"
+  fi
+  for f in packages-skipped packages-unavailable packages-failed packages-aur-skipped packages-aur-failed; do
+    [[ -s "$STATE/$f.txt" ]] && printf '  %s: %s (%s)\n' "$f" "$STATE/$f.txt" "$(paste -sd' ' "$STATE/$f.txt")"
+  done
+  printf '  withheld for this machine: %s (sudo ls -R)\n' "$REF"
+  if [[ -n "$ROOT" ]]; then
+    printf '  live-only commands: %s\n' "$PLAN"
+  else
+    printf '  log: %s\n' "$LOG"
+    printf '\nReboot now: systemctl reboot\n'
+  fi
+}
+
+# --- main ---
+
+make_state_dir
+ensure_restic_stack
+[[ -f "$REPO_DIR/config" ]] || die "no restic repository at $REPO_DIR"
+[[ -z "$ROOT" && -z "${RESTORE_NOW_DETACHED:-}" ]] && ensure_password
+[[ -f "$PASS_FILE" ]] || die "missing restic password file: $PASS_FILE"
+SNAP_ID="$(resolve_snapshot)"
+[[ -n "$SNAP_ID" ]] || die "no snapshot '$SNAPSHOT' in $REPO_DIR"
+# Catch a wrong account now rather than after a long extraction.
+check_snapshot_home
+
+if [[ -z "$ROOT" && -z "${RESTORE_NOW_DETACHED:-}" ]]; then
+  detach_and_follow
+fi
+
+exec {restore_lock_fd}>"$STATE/restore.lock"
+flock -n "$restore_lock_fd" || die "another restore is active for ${ROOT:-this system}"
+trap on_exit EXIT
+[[ -n "$ROOT" ]] && : >"$PLAN"
+msg "restoring snapshot ${SNAP_ID:0:8} to ${ROOT:-this system}"
+printf '%s\n' "$SNAP_ID" >"$STATE/snapshot"
+stage_snapshot
+read_manifests
+detect_traits
+build_apply
+
+if [[ -z "$ROOT" ]] && command -v snapper >/dev/null && snapper list-configs 2>/dev/null | grep '^root ' >/dev/null; then
+  run_live "snapper snapshot of this system before the restore" \
+    snapper -c root create --description "before restore-now" || true
+fi
+
+if ((PACKAGES)); then
+  step "package repositories" setup_repositories
+  # Before any package installs, so their hooks and build settings apply.
+  if [[ -z "$ROOT" ]]; then
+    # /usr/local too: the hooks run helpers from /usr/local/sbin.
+    step "pacman hooks, their helpers and makepkg settings" eval \
+      'copy_path /etc/pacman.d/hooks && copy_path /usr/local && copy_path /etc/makepkg.conf && copy_path /etc/makepkg.conf.d'
+  fi
+  step "packages" install_native
+  step "AUR packages" install_aur
+  step "Flatpak apps" install_flatpaks
+fi
+step "system configuration" apply_system
+step "hand-installed files under /usr" apply_unowned_usr
+step "home folder" apply_home
+step "home snapshot subvolume" apply_home_snapshots
+step "extra data" apply_data
+step "group memberships" apply_groups
+step "locales and systemd" finish_system
+step "boot settings" merge_limine
+step "backup kit" apply_kit
+step "DNS resolver file" apply_resolv
+
+printf 'time=%s snapshot=%s problems=%s\n' "$(date -Is)" "$SNAP_ID" "${#FAILED[@]}" >"$STATE/done"
+rm -rf -- "$APPLY"
+[[ -z "$ROOT" && ${#FAILED[@]} -eq 0 ]] && rm -rf -- "$STAGE"
+summary
+((${#FAILED[@]} == 0))

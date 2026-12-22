@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+usage() {
+  cat <<'EOF'
+Notify the desktop user that linux-backup.service failed.
+
+  ./bin/notify-failure
+  ./bin/notify-failure -h|--help
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+notify_user 2 "Backup failed" "linux-backup.service failed — run: journalctl -u linux-backup -n 50"

@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/coverage.sh"
+
+usage() {
+  cat <<'EOF'
+Restore the newest snapshot into scratch roots, never onto this system, and
+check each one.
+
+  test-restore [PROFILE...]
+
+PROFILE is "detected" (this machine) or a file name from config/profiles/
+without .conf. Default: detected amd-desktop intel-laptop. Each gets a fresh
+root under TEST_BASE (default /var/tmp/restore-test) seeded like a fresh
+Arch-based install; all share one extracted snapshot. Besides check-restore this
+tests the generated pacman.conf and boot settings, shows check-restore
+failing on a removed kept path, and resolves the package list against the
+generated pacman.conf with a throwaway package database. The roots are left
+for inspection; delete TEST_BASE afterwards.
+EOF
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+rerun_as_root "$@"
+export LC_ALL=C
+
+BASE="${TEST_BASE:-/var/tmp/restore-test}"
+STAGE="$BASE/stage"
+U="$(real_user)"
+PROFILES=("$@")
+((${#PROFILES[@]} > 0)) || PROFILES=(detected amd-desktop intel-laptop)
+FRESH_PARTUUID=00000000-0000-4000-8000-000000000000
+failures=0
+
+check() {
+  local desc="$1"
+  shift
+  if "$@"; then
+    printf 'ok    %s\n' "$desc"
+  else
+    printf 'FAIL  %s\n' "$desc"
+    failures=$((failures + 1))
+  fi
+}
+
+# What a fresh Arch-based install has before restore-now runs.
+seed_root() {
+  local dir="$1"
+  rm -rf -- "$dir"
+  mkdir -p "$dir/etc/default" "$dir/home/$U/.config/autostart"
+  cat >"$dir/etc/pacman.conf" <<'EOF'
+[options]
+HoldPkg = pacman glibc
+Architecture = auto
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+
+[multilib]
+Include = /etc/pacman.d/mirrorlist
+EOF
+  cat >"$dir/etc/default/limine" <<EOF
+TARGET_OS_NAME="Arch Linux"
+
+ESP_PATH="/boot"
+
+KERNEL_CMDLINE[default]+="cryptdevice=PARTUUID=$FRESH_PARTUUID:root root=/dev/mapper/root zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs"
+KERNEL_CMDLINE[default]+=" quiet splash loglevel=0 systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0"
+
+ENABLE_UKI=yes
+CUSTOM_UKI_NAME="arch"
+
+ENABLE_LIMINE_FALLBACK=yes
+FIND_BOOTLOADERS=yes
+BOOT_ORDER="*, *fallback, Snapshots"
+MAX_SNAPSHOT_ENTRIES=5
+SNAPSHOT_FORMAT_CHOICE=5
+EOF
+  printf '# a default the fresh install created\n' >"$dir/home/$U/.config/autostart/zz-fresh-default.desktop"
+  chown -R "$U:$(id -gn "$U")" "$dir/home/$U"
+}
+
+expected_isa_suffix() {
+  local hw="$1"
+  if grep -qx 'znver4=1' "$hw"; then echo znver4
+  elif grep -qxE 'isa=v[34]' "$hw"; then sed -n 's/^isa=//p' "$hw"
+  fi
+}
+
+backup_had_repo() {
+  local list
+  list="$(find "$MANIFEST_DIR" -name '*-pacman-repos.txt' | sort | tail -n 1)"
+  [[ -n "$list" ]] && grep -qxE "$1" "$list"
+}
+
+pacman_conf_ok() {
+  local conf="$1" sfx="$2" r
+  for r in core extra multilib; do
+    grep -qxF "[$r]" "$conf" || return 1
+  done
+  if backup_had_repo chaotic-aur; then grep -qxF '[chaotic-aur]' "$conf" || return 1; fi
+  if ! backup_had_repo 'cachyos.*'; then
+    ! grep -q '^\[cachyos' "$conf"
+    return
+  fi
+  # Only this CPU's optimized repositories, ahead of Arch's.
+  [[ "$(awk '/^\[/ && $0 != "[options]" {print; exit}' "$conf")" == "[cachyos${sfx:+-$sfx}]" ]] || return 1
+  if [[ -n "$sfx" ]]; then
+    [[ "$(grep -cE '^\[cachyos-' "$conf")" == 3 ]] && [[ "$(grep -cE "^\[cachyos-(core-|extra-)?$sfx\]" "$conf")" == 3 ]]
+  else
+    ! grep -qE '^\[cachyos-' "$conf"
+  fi
+}
+
+# The target keeps its own disk and gains the backup's boot order.
+limine_ok() {
+  local cur="$1" old="$2" old_bo old_uuid
+  old_bo="$(grep -E '^BOOT_ORDER=' "$old" | tail -n 1)"
+  old_uuid="$(grep -oE 'cryptdevice=PARTUUID=[^:]+' "$old" | head -n 1)"
+  [[ "$(grep -c '^BOOT_ORDER=' "$cur")" == 1 ]] && grep -qF "PARTUUID=$FRESH_PARTUUID" "$cur" &&
+    { [[ -z "$old_bo" ]] || grep -qxF -- "$old_bo" "$cur"; } &&
+    { [[ -z "$old_uuid" ]] || ! grep -qF -- "$old_uuid" "$cur"; }
+}
+
+# Resolve a package list against a pacman.conf with a throwaway database.
+resolve() {
+  local label="$1" conf="$2" list="$3" db="$BASE/pacdb-$1" cfg="$BASE/pacman-$1.conf" pkgs=()
+  rm -rf -- "$db"
+  mkdir -p "$db"
+  sed '/^DownloadUser/d' "$conf" >"$cfg"
+  pacman -Sy --dbpath "$db" --config "$cfg" --logfile "$BASE/pacman-$label.log" >/dev/null 2>&1 || {
+    warn "$label: pacman -Sy failed"
+    return 1
+  }
+  pacman -Slq --dbpath "$db" --config "$cfg" | sort -u >"$db/available"
+  comm -23 "$list" "$db/available" >"$BASE/unavailable-$label.txt"
+  mapfile -t pkgs < <(comm -12 "$list" "$db/available")
+  pacman -Sp --dbpath "$db" --config "$cfg" --logfile "$BASE/pacman-$label.log" --noconfirm --ask 4 \
+    --print-format '%r %n' "${pkgs[@]}" >"$BASE/resolved-$label.txt" 2>"$BASE/resolve-$label.err" || {
+    warn "$label: dependency resolution failed: $(head -n 3 "$BASE/resolve-$label.err" | paste -sd' ')"
+    return 1
+  }
+  printf '      %s: %d requested, %d unavailable (%s), %d with dependencies; by repository: %s\n' \
+    "$label" "$(wc -l <"$list")" "$(wc -l <"$BASE/unavailable-$label.txt")" \
+    "$(paste -sd' ' "$BASE/unavailable-$label.txt")" "$(wc -l <"$BASE/resolved-$label.txt")" \
+    "$(awk '{print $1}' "$BASE/resolved-$label.txt" | sort | uniq -c | awk '{printf "%s=%s ", $2, $1}')"
+  [[ ! -s "$BASE/unavailable-$label.txt" ]]
+}
+
+# check-restore must catch a kept path that is missing before its pass counts.
+failure_demo() {
+  local dir="$1" kept="" path out rc=0
+  while IFS=$'\t' read -r kind _ path _; do
+    [[ "$kind" == keep && -e "$dir$path" ]] && { kept="$path"; break; }
+  done < <(coverage_rows "/home/$U")
+  [[ -n "$kept" ]] || { warn "no keep row to test with"; return 1; }
+  mv -- "$dir$kept" "$dir$kept.test-aside"
+  out="$(bash "$CODE_DIR/bin/check-restore" --root "$dir")" || rc=$?
+  mv -- "$dir$kept.test-aside" "$dir$kept"
+  printf '      with %s removed: exit %s, %s\n' "$kept" "$rc" "$(grep '^FAIL' <<<"$out" | paste -sd';')"
+  ((rc == 1)) && grep -qxF "FAIL  keep $kept: missing" <<<"$out"
+}
+
+mkdir -p "$BASE"
+chmod 700 "$BASE"
+phase1_done=0
+for name in "${PROFILES[@]}"; do
+  dir="$BASE/$name"
+  state="$dir/var/lib/restore-now"
+  printf '\n===== %s =====\n' "$name"
+  args=(--root "$dir" --stage "$STAGE")
+  if [[ "$name" != detected ]]; then
+    [[ -f "$KIT_DIR/config/profiles/$name.conf" ]] || die "no profile config/profiles/$name.conf"
+    args+=(--profile "$KIT_DIR/config/profiles/$name.conf")
+  fi
+  seed_root "$dir"
+  rc=0
+  SUDO_USER="$U" bash "$CODE_DIR/restore-now" "${args[@]}" 2>&1 | tee "$BASE/$name.log" || rc=$?
+  check "$name: restore-now exit 0" test "$rc" = 0
+  [[ -f "$state/hardware" ]] || { failures=$((failures + 1)); continue; }
+  printf '      traits: %s\n' "$(grep -v '^model=' "$state/hardware" | paste -sd' ')"
+
+  rc=0
+  bash "$CODE_DIR/bin/check-restore" --root "$dir" >"$BASE/$name.check" || rc=$?
+  grep -vE '^(ok|skip) ' "$BASE/$name.check" || true
+  check "$name: check-restore ($(tail -n 1 "$BASE/$name.check"))" test "$rc" = 0
+  check "$name: failure demo, check-restore fails on a missing kept path" failure_demo "$dir"
+  if [[ -d "$STAGE/home/$U/.config/autostart" ]]; then
+    check "$name: leftover fresh-install autostart entry removed" \
+      test ! -e "$dir/home/$U/.config/autostart/zz-fresh-default.desktop"
+  fi
+  sfx="$(expected_isa_suffix "$state/hardware")"
+  check "$name: pacman.conf has the repositories for ${sfx:-generic x86-64}" pacman_conf_ok "$dir/etc/pacman.conf" "$sfx"
+  if [[ -f "$state/reference/etc/default/limine" ]]; then
+    check "$name: boot settings keep the new disk and gain the old boot order" \
+      limine_ok "$dir/etc/default/limine" "$state/reference/etc/default/limine"
+  fi
+  if grep -qx 'data_drive=0' "$state/hardware"; then
+    for src in "$STAGE"/mnt/*/; do
+      [[ -d "$src" ]] || continue
+      check "$name: ${src#"$STAGE"} restored without the data drive" diff -rq "$src" "$dir${src#"$STAGE"}"
+    done
+  fi
+  check "$name: packages resolve against the generated pacman.conf" \
+    resolve "$name" "$dir/etc/pacman.conf" "$state/packages-native.txt"
+  if ((phase1_done == 0)) && [[ -f "$state/pacman.conf.phase1" ]]; then
+    printf 'cachyos-keyring\ncachyos-mirrorlist\ncachyos-v3-mirrorlist\ncachyos-v4-mirrorlist\nchaotic-keyring\nchaotic-mirrorlist\npacman\n' \
+      >"$BASE/phase1-packages.txt"
+    check "phase-1 pacman.conf installs the keyrings and mirrorlists" \
+      resolve phase1 "$state/pacman.conf.phase1" "$BASE/phase1-packages.txt"
+    phase1_done=1
+  fi
+  printf '      plan for a live system: %d commands in %s\n' "$(grep -vc '^#' "$state/plan.txt")" "$state/plan.txt"
+done
+
+printf '\n%s\n' "$( ((failures == 0)) && echo "all checks passed" || echo "$failures check(s) failed")"
+printf 'scratch roots: %s (delete with: sudo rm -rf %s)\n' "$BASE" "$BASE"
+((failures == 0))

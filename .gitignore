@@ -1,0 +1,13 @@
+# Everything a running kit creates. The password and the repository must never
+# be committed.
+/restic-repo/
+/restic-cache/
+/restic-password.txt
+/logs/
+/manifests/
+/state/
+/.backup-now.lock
+/.verify-restore.*
+/.run/
+luks-header-*
+*.key

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/coverage.sh"
+
+CHECK_SUBSET="${CHECK_SUBSET:-5%}"
+RUN_LOCK="$KIT_DIR/.backup-now.lock"
+FULL=0
+
+if [[ "${1:-}" == "--full" ]]; then
+  FULL=1
+elif [[ -n "${1:-}" ]]; then
+  die "usage: verify-backup [--full]"
+fi
+
+rerun_as_root "$@"
+
+REAL_USER="$(real_user)"
+REAL_GROUP="$(real_group)"
+SMOKE_DIR="$(mktemp -d "$KIT_DIR/.verify-restore.XXXXXX")"
+
+cleanup() {
+  local status=$?
+  trap - EXIT
+  rm -rf -- "$SMOKE_DIR"
+  chown -R "$REAL_USER:$REAL_GROUP" "$REPO_DIR" "$LOG_DIR" "$MANIFEST_DIR" "$RESTIC_CACHE_DIR" "$PASS_FILE" 2>/dev/null || true
+  exit "$status"
+}
+trap cleanup EXIT
+
+exec 9>"$RUN_LOCK"
+flock -n 9 || die "backup or verification already active"
+
+if pgrep -x restic >/dev/null 2>&1; then
+  die "another restic process is active; wait for it to finish"
+fi
+
+mkdir -p "$RESTIC_CACHE_DIR"
+chown -R "$REAL_USER:$REAL_GROUP" "$REPO_DIR" "$LOG_DIR" "$MANIFEST_DIR" "$RESTIC_CACHE_DIR" "$PASS_FILE" 2>/dev/null || true
+ensure_repo
+restic_env unlock
+
+msg "available system-state snapshots"
+restic_env snapshots --tag system-state --compact
+
+msg "checking repository structure and data"
+if [[ "$FULL" == 1 ]]; then
+  restic_env check --retry-lock 10m --read-data
+else
+  restic_env check --retry-lock 10m --read-data-subset="$CHECK_SUBSET"
+fi
+
+# Every coverage.txt row against the newest snapshot, in one listing: each
+# row's parent directory shows whether the path exists, and listing a drop
+# row's own directory shows whether anything is under it.
+msg "checking coverage (config/coverage.txt) against the latest snapshot"
+REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+coverage="$(coverage_rows "$REAL_HOME")" || die "cannot read coverage rows"
+[[ -n "$coverage" ]] || die "no coverage rows"
+mapfile -t rows <<< "$coverage"
+dirs=()
+for row in "${rows[@]}"; do
+  IFS=$'\t' read -r kind _ path _ <<<"$row"
+  [[ "$kind" == usr ]] && continue
+  dirs+=("$(dirname -- "$path")")
+  [[ "$kind" == drop ]] && dirs+=("$path")
+done
+declare -A type=() kids=()
+listing="$(restic_env ls --json latest --tag system-state "${dirs[@]}" \
+           | jq -r 'select(.path != null) | .type + "\t" + .path' | sort -u)" || die "cannot list snapshot coverage"
+while IFS=$'\t' read -r t path; do
+  [[ -n "$path" ]] || continue
+  type[$path]="$t"
+  kids[$(dirname -- "$path")]=1
+done <<< "$listing"
+# usr rows: files inside the kit's unowned-/usr archive as the snapshot has it.
+declare -A in_usr=()
+while IFS= read -r path; do
+  in_usr[/$path]=1
+done < <(restic_env dump latest --tag system-state "$KIT_DIR/state/unowned-usr.tar" 2>/dev/null | tar -tf - 2>/dev/null || true)
+missing=0
+for row in "${rows[@]}"; do
+  IFS=$'\t' read -r kind _ path _ <<<"$row"
+  if [[ "$kind" == usr ]]; then
+    if [[ -z "${in_usr[$path]:-}" ]]; then
+      warn "latest snapshot's state/unowned-usr.tar is missing $path (usr)"
+      missing=$((missing + 1))
+    fi
+  elif [[ "$kind" == drop ]]; then
+    if [[ -n "${kids[$path]:-}" || ( -n "${type[$path]:-}" && "${type[$path]}" != dir ) ]]; then
+      warn "latest snapshot contains $path"
+      missing=$((missing + 1))
+    fi
+  elif [[ -z "${type[$path]:-}" ]]; then
+    warn "latest snapshot is missing $path ($kind)"
+    missing=$((missing + 1))
+  fi
+done
+((missing == 0)) || die "$missing coverage rows failed"
+msg "all ${#rows[@]} coverage rows hold"
+
+msg "running verified restore smoke test"
+restic_env restore latest \
+  --tag system-state \
+  --verify \
+  --include /etc/passwd \
+  --include /etc/fstab \
+  --target "$SMOKE_DIR"
+
+[[ -s "$SMOKE_DIR/etc/passwd" ]] || die "restore smoke test did not produce /etc/passwd"
+
+msg "repository size"
+restic_env stats latest --tag system-state --mode restore-size
+msg "verification passed"

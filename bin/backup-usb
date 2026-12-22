@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+usage() {
+  cat <<'EOF'
+Copy this kit to a USB stick, check every byte on the stick, then power it off.
+
+  backup-usb [--full] [MOUNTPOINT]
+
+MOUNTPOINT defaults to the only drive mounted under /run/media/$USER. The kit
+goes to MOUNTPOINT/backup-kit: restic-repo/ as plain files, everything else in
+kit-files.tar. Only new repository files are written, so a later run takes
+minutes, not the half hour of a full archive. Files the repository dropped leave
+the stick only after the new copy reads back clean, except with --full. It works
+on exFAT and needs room for one copy plus what is new. Pull the stick when the
+desktop says it is safe.
+
+  --full   compare every file by content and rewrite what differs. Use it when
+           a check of the stick failed. It clears dropped files before the
+           read-back, so older snapshots on the stick don't survive it stopping.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+rerun_as_root "$@"
+
+# A lid close must not suspend the laptop halfway through a copy.
+if [[ -z "${BACKUP_USB_INHIBITED:-}" ]]; then
+  export BACKUP_USB_INHIBITED=1
+  exec systemd-inhibit --what=sleep:idle:handle-lid-switch --who=backup-usb \
+    --why='Copying the backup to a USB stick' bash "$0" "$@"
+fi
+
+full=0
+if [[ "${1:-}" == --full ]]; then full=1; shift; fi
+(( $# <= 1 )) || { usage >&2; exit 2; }
+
+for tool in restic rsync jq flock tar findmnt lsblk udisksctl; do
+  command -v "$tool" >/dev/null 2>&1 || die "missing required command: $tool"
+done
+
+user="$(real_user)"
+if [[ -n "${1:-}" ]]; then
+  mnt="$(realpath -e -- "$1")" || die "not found: $1"
+  mountpoint -q -- "$mnt" || die "not a mountpoint: $mnt"
+else
+  mapfile -t mounts < <(findmnt -lno TARGET | grep -F "/run/media/$user/" || true)
+  (( ${#mounts[@]} > 0 )) || die "no USB drive mounted under /run/media/$user"
+  (( ${#mounts[@]} == 1 )) || die "several drives are mounted, name one: ${mounts[*]}"
+  mnt="${mounts[0]}"
+fi
+dev="$(findmnt -no SOURCE --target "$mnt")"
+fstype="$(findmnt -no FSTYPE --target "$mnt")"
+[[ "$dev" == /dev/* ]] || die "$mnt is not on a block device: $dev"
+# This unmounts, rewrites and powers off the drive, so it has to be a USB one.
+lsblk -sno TRAN -- "$dev" | grep -x usb >/dev/null || die "$dev is not a USB drive"
+[[ "$(findmnt -no SOURCE --target "$REPO_DIR")" != "$dev" ]] || die "$mnt holds the repository itself"
+
+# RESTIC_PASSWORD_FILE may name another file; the stick has to open with the
+# password that travels in its own kit.
+PASS_FILE="$KIT_DIR/restic-password.txt"
+[[ -f "$PASS_FILE" ]] || die "missing kit password file: $PASS_FILE"
+[[ ! -L "$PASS_FILE" ]] || die "$PASS_FILE is a link; replace it with the password file itself"
+
+umask 077
+RUN_LOCK="$KIT_DIR/.backup-now.lock"
+exec 9>"$RUN_LOCK" || die "cannot open $RUN_LOCK"
+flock -n 9 || die "backup, mirror, verification or export already active"
+
+remounted=0
+on_exit() {
+  local rc=$?
+  (( rc == 0 )) && return 0
+  set +e
+  ( append_history usb failed "$dev exit $rc" )
+  (( remounted == 0 )) || udisksctl unmount -b "$dev" >/dev/null 2>&1
+  notify_user 2 "USB backup failed" "Do not rely on the copy on this stick. See the terminal."
+}
+trap on_exit EXIT
+
+# Unmounting empties the page cache, so what is checked afterwards came off the
+# stick. A stick pulled without eject can leave exFAT metadata inconsistent.
+# Root on purpose: polkit denies udisks mounts to apps outside the login session,
+# which includes terminals. The stick ends up under /run/media/root until done.
+remount() {
+  remounted=1
+  udisksctl unmount -b "$dev" >/dev/null || die "cannot unmount $dev"
+  if [[ "$fstype" == exfat ]] && command -v fsck.exfat >/dev/null 2>&1; then
+    local rc=0
+    msg "checking the stick's filesystem"
+    fsck.exfat -p "$dev" || rc=$?
+    (( rc <= 1 )) || die "fsck.exfat could not repair $dev (exit $rc); reformat the stick or use another one"
+  fi
+  # udiskie may have got there first.
+  mnt="$(findmnt -no TARGET --source "$dev" || true)"
+  if [[ -z "$mnt" ]]; then
+    udisksctl mount -b "$dev" >/dev/null || die "cannot mount $dev"
+    mnt="$(findmnt -no TARGET --source "$dev")"
+  fi
+  dest="$mnt/backup-kit"
+}
+
+# Snapshots go first, so at every step each snapshot left on the stick still has
+# its index and data.
+delete_stale() {
+  local part
+  for part in snapshots index keys data; do
+    "${rsync_repo[@]}" --delete --existing --ignore-existing "$REPO_DIR/$part/" "$dest/restic-repo/$part/" || \
+      die "could not clear old files from $dest/restic-repo/$part"
+  done
+}
+
+msg "checking source repository"
+restic --no-cache -r "$REPO_DIR" -p "$PASS_FILE" check || die "source repository check failed; fix it before copying"
+
+remount
+mkdir -p -- "$dest" || die "cannot write to $dest"
+[[ -z "$(find "$dest" -type l -print -quit)" ]] || die "$dest holds symbolic links; use an empty stick"
+if [[ -f "$dest/restic-repo/config" ]]; then
+  cmp -s -- "$REPO_DIR/config" "$dest/restic-repo/config" || \
+    die "$dest holds a different repository; use an empty stick"
+elif [[ -e "$dest/restic-repo" && -n "$(find "$dest/restic-repo" -mindepth 1 -print -quit)" ]]; then
+  die "$dest/restic-repo holds something that is not this repository; use an empty stick"
+fi
+mkdir -p -- "$dest/restic-repo" || die "cannot write to $dest"
+# A partial left by a failed run must not count against the old archive below.
+partial=kit-files.tar.partial
+rm -f -- "$dest/$partial" || die "cannot replace $dest/$partial"
+
+# Sorted transfer puts data/ before index/ and snapshots/, and nothing is deleted
+# here, so a copy that stops halfway leaves every older snapshot on the stick readable.
+rsync_repo=(rsync -r --no-perms --no-owner --no-group --no-times --omit-dir-times
+  --no-inc-recursive --exclude='/locks/*')
+if (( full )); then rsync_repo+=(--checksum); else rsync_repo+=(--size-only); fi
+
+need="$("${rsync_repo[@]}" --dry-run --stats "$REPO_DIR/" "$dest/restic-repo/" |
+  sed -n 's/^Total transferred file size: \([0-9,]*\) bytes.*/\1/p' | tr -d ,)"
+[[ "$need" =~ ^[0-9]+$ ]] || die "cannot work out how much data to copy"
+kit_size="$(du -sb --exclude=restic-repo --exclude=restic-cache -- "$KIT_DIR" | cut -f1)"
+need=$(( need + kit_size + 512 * 1024 * 1024 ))
+avail="$(df -B1 --output=avail -- "$mnt" | tail -n 1 | tr -d ' ')"
+old_tar="$mnt/backup-kit.tar"
+if (( avail < need )) && [[ -f "$old_tar" ]] && (( avail + $(stat -c %s -- "$old_tar") >= need )); then
+  [[ -t 0 ]] || die "$old_tar must go to make room; run this in a terminal"
+  printf 'The stick needs %d GiB free and has %d GiB. Delete the old %s (%d GiB)? [y/N] ' \
+    $(( need >> 30 )) $(( avail >> 30 )) "$old_tar" $(( $(stat -c %s -- "$old_tar") >> 30 ))
+  read -r answer
+  [[ "$answer" == [yY]* ]] || die "stopped; nothing was copied"
+  rm -f -- "$old_tar"
+  sync -- "$mnt"
+  avail="$(df -B1 --output=avail -- "$mnt" | tail -n 1 | tr -d ' ')"
+fi
+(( avail >= need )) || die "$mnt has $(( avail >> 20 )) MiB free, the copy needs $(( need >> 20 )) MiB"
+
+msg "copying repository to $dest"
+"${rsync_repo[@]}" --info=progress2 "$REPO_DIR/" "$dest/restic-repo/" || die "copy failed: $dest/restic-repo"
+
+msg "packing the rest of the kit"
+name="${KIT_DIR##*/}"
+tar -C "${KIT_DIR%/*}" --exclude="$name/.backup-now.lock" --exclude="$name/restic-cache" \
+  --exclude="$name/restic-repo" -cf "$dest/$partial" "$name" || die "archive write failed: $dest/$partial"
+
+# A damaged file only the old state used can't be repaired, and would fail the
+# read-back every time.
+if (( full )); then delete_stale; fi
+
+msg "flushing to the stick"
+sync -f -- "$dest" || die "sync failed; the copy is incomplete"
+remount
+
+msg "reading the whole copy back from the stick"
+restic --no-lock --no-cache -r "$dest/restic-repo" -p "$PASS_FILE" check --read-data || \
+  die "the copy on the stick is damaged; run: backup-usb --full"
+tar -C "${KIT_DIR%/*}" -df "$dest/$partial" || die "kit archive differs from the kit; do not use it"
+mv -f -- "$dest/$partial" "$dest/kit-files.tar" || die "cannot finish $dest/kit-files.tar"
+cp -f -- "$CODE_DIR/bin/restore-from-usb" "$dest/restore-from-usb" || die "cannot copy restore-from-usb to the stick"
+
+msg "clearing files the repository no longer uses"
+delete_stale
+sync -f -- "$dest" || die "sync failed after clearing old files"
+restic --no-lock --no-cache -r "$dest/restic-repo" -p "$PASS_FILE" check || \
+  die "the copy on the stick is damaged; run: backup-usb --full"
+snap="$(restic --no-lock --no-cache -r "$dest/restic-repo" -p "$PASS_FILE" snapshots --json | jq -r 'sort_by(.time)[-1].short_id // "none"')"
+sync -f -- "$dest" || die "sync failed after the check"
+
+udisksctl unmount -b "$dev" >/dev/null || die "copy verified, but $dev would not unmount; eject it before pulling"
+append_history usb ok "verified, latest snapshot $snap"
+disk="$(lsblk -no PKNAME -- "$dev" | head -n 1)"
+if [[ -n "$disk" ]] && mounted="$(lsblk -nro MOUNTPOINTS "/dev/$disk")" &&
+    [[ -z "${mounted//$'\n'/}" ]] && udisksctl power-off -b "/dev/$disk" >/dev/null 2>&1; then
+  done_note="The stick is powered off. Pull it."
+else
+  done_note="This partition is unmounted, but the stick is still on. Eject it from the file manager before pulling it."
+fi
+msg "copy verified. $done_note"
+notify_user 2 "USB backup verified" "$done_note"

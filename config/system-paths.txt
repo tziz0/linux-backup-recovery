@@ -1,0 +1,12 @@
+# System paths restore-now stages and merges onto the target (no deletes).
+# /home and /mnt are always restored. Exceptions, including the hardware-specific
+# ones, are in hardware-rules.txt. Unmodified package files under /etc are
+# skipped: the target's own packages provide them.
+/etc
+/root
+/usr/local
+/var/lib/NetworkManager
+/var/lib/iwd
+/var/lib/systemd/linger
+# Reference only (hardware-rules.txt: never).
+/boot/limine.conf

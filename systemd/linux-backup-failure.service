@@ -1,0 +1,6 @@
+[Unit]
+Description=Notify the desktop user that the system backup failed
+
+[Service]
+Type=oneshot
+ExecStart=@CODE_DEST@/bin/notify-failure

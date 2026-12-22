@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/bin/common.sh"
+
+usage() {
+  cat <<'EOF'
+Take a system-state restic snapshot of this machine's setup.
+
+  backup-now
+  backup-now --dry-run
+  backup-now --force-prune --force-check
+  backup-now --no-mirror
+  backup-now --live
+  backup-now --init
+
+Flags:
+  --dry-run       pass --dry-run to restic backup; skip forget/prune/check/mirror
+  --force-prune   prune packs on this run regardless of interval
+  --force-check   run restic check on this run regardless of interval
+  --no-mirror     skip the off-drive mirror
+  --live          back up the live filesystem instead of btrfs snapshots
+  --init          allow starting a new repository when this kit has backed up
+                  before but restic-repo/ is missing
+  -h, --help      print this usage and exit 0
+
+Environment:
+  FORGET=0        skip the retention policy (no snapshots are forgotten)
+EOF
+}
+
+# Save argv before the parse loop shifts it, so rerun_as_root re-executes
+# with the same flags the user passed.
+ORIG_ARGS=("$@")
+DRY_RUN=0
+FORCE_PRUNE="${FORCE_PRUNE:-0}"
+FORCE_CHECK="${FORCE_CHECK:-0}"
+MIRROR="${MIRROR:-1}"
+FORGET="${FORGET:-1}"
+BACKUP_CONSISTENT="${BACKUP_CONSISTENT:-1}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --force-prune) FORCE_PRUNE=1 ;;
+    --force-check) FORCE_CHECK=1 ;;
+    --no-mirror) MIRROR=0 ;;
+    --live) BACKUP_CONSISTENT=0 ;;
+    --init) export ALLOW_INIT=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="$LOG_DIR/backup-$STAMP.log"
+CHECK_SUBSET="${CHECK_SUBSET:-1%}"
+RUN_LOCK="$KIT_DIR/.backup-now.lock"
+
+run_manifest() {
+  local name="$1"
+  shift
+  {
+    printf '$'
+    printf ' %q' "$@"
+    printf '\n'
+    "$@"
+  } >"$MANIFEST_DIR/$STAMP-$name.txt" 2>&1 || failed_manifests+=("$name")
+}
+# a failed inventory used to pass silently. The ones a rebuild installs
+# from make the run incomplete (below); the rest stay best-effort.
+failed_manifests=()
+
+rerun_as_root "${ORIG_ARGS[@]}"
+
+REAL_USER="$(real_user)"
+export REAL_USER
+REAL_GROUP="$(real_group)"
+REAL_UID="$(id -u "$REAL_USER")"
+REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+
+finalize_permissions() {
+  local status=$? top=/run/lbr-backup-top
+  trap - EXIT INT TERM
+  # INT/TERM must still repair ownership and delete leftover backup-
+  # subvolumes: run_consistent_backup runs on the left of a pipe, so its own
+  # cleanup never runs in this shell.
+  # Only this run's process group: a global pkill would also hit a restore or
+  # check started elsewhere.
+  pkill -x restic -g "$(ps -o pgid= -p $$ | tr -d ' ')" 2>/dev/null || true
+  if [[ -d "$top" ]]; then
+    btrfs subvolume delete "$top/@lbr-root" 2>/dev/null || true
+    btrfs subvolume delete "$top/@lbr-home" 2>/dev/null || true
+    btrfs subvolume delete "$top/@lbr-log"  2>/dev/null || true
+    umount "$top" 2>/dev/null || true
+    rmdir "$top" 2>/dev/null || true
+  fi
+  chown -R "$REAL_USER:$REAL_GROUP" "$REPO_DIR" "$LOG_DIR" "$MANIFEST_DIR" "$RESTIC_CACHE_DIR" "$PASS_FILE" "$STATE_DIR" "$RUN_DIR" 2>/dev/null || true
+  exit "$status"
+}
+
+umask 077
+mkdir -p "$REPO_DIR" "$LOG_DIR" "$MANIFEST_DIR" "$RESTIC_CACHE_DIR" "$STATE_DIR" "$RUN_DIR"
+
+exec 9>"$RUN_LOCK"
+flock -w "${BACKUP_LOCK_WAIT:-0}" 9 || die "another backup-now run is active"
+if [[ "${BACKUP_LOCK_WAIT:-0}" != 0 ]] && ! systemd-ac-power; then
+  msg "AC lost while waiting for the backup lock; skipping scheduled backup"
+  exit 0
+fi
+
+if pgrep -x restic >/dev/null 2>&1; then
+  die "another restic process is active; wait for it to finish before starting a backup"
+fi
+
+# Install cleanup only once this run owns the backup: a refused run must not
+# tear down the active run's snapshots.
+trap finalize_permissions EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Interrupted root-run operations can leave repository files inaccessible to
+# the normal user. Repair only backup-owned paths.
+chown -R "$REAL_USER:$REAL_GROUP" "$REPO_DIR" "$LOG_DIR" "$MANIFEST_DIR" "$RESTIC_CACHE_DIR" "$PASS_FILE" "$STATE_DIR" 2>/dev/null || true
+
+export RESTIC_REPOSITORY="$REPO_DIR"
+export RESTIC_PASSWORD_FILE="$PASS_FILE"
+export RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR"
+
+if [[ -f "$REPO_DIR/config" ]]; then
+  msg "removing stale repository locks"
+  restic unlock
+fi
+
+init_repo_if_needed
+
+[[ -f "$EXCLUDES" ]] || die "missing exclude file: $EXCLUDES"
+
+AVAILABLE_KIB="$(df -Pk "$REPO_DIR" | awk 'NR==2 {print $4}')"
+if [[ "$AVAILABLE_KIB" =~ ^[0-9]+$ ]] && (( AVAILABLE_KIB < 5 * 1024 * 1024 )); then
+  die "less than 5 GiB free on repository filesystem; refusing to run"
+elif [[ "$AVAILABLE_KIB" =~ ^[0-9]+$ ]] && (( AVAILABLE_KIB < 20 * 1024 * 1024 )); then
+  warn "less than 20 GiB free on repository filesystem; backup or prune may run out of space"
+fi
+
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/hardware.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/discover.sh"
+
+# Keys the target needs before it can install from the extra repositories:
+# everything in pacman's keyring that the Arch keyring does not ship,
+# minus this machine's own master key.
+extra_pacman_keys() {
+  local gpgdir=/etc/pacman.d/gnupg fpr
+  comm -23 \
+    <(gpg --homedir "$gpgdir" --list-keys --with-colons 2>/dev/null \
+        | awk -F: '/^pub/ {getline; if ($1 == "fpr") print $10}' | sort -u) \
+    <(gpg --show-keys --with-colons /usr/share/pacman/keyrings/archlinux.gpg 2>/dev/null \
+        | awk -F: '/^pub/ {getline; if ($1 == "fpr") print $10}' | sort -u) \
+    | while read -r fpr; do
+        gpg --homedir "$gpgdir" --list-keys --with-colons "$fpr" 2>/dev/null \
+          | grep '^uid:.*Pacman Keyring Master Key' >/dev/null || printf '%s\n' "$fpr"
+      done
+}
+
+# Files under /usr that no package owns and nothing regenerates: sleep hooks,
+# polkit policies, installer drop-ins. excludes.txt leaves /usr/lib and
+# /usr/share to the package manifests, so these travel as one archive in the
+# kit's state folder, which is in the snapshot; restore-now unpacks it. An empty
+# package file list would make all of /usr look unowned, hence the size limit.
+save_unowned_usr() {
+  local owned="$RUN_DIR/usr-owned.txt" list="$RUN_DIR/usr-unowned.txt" tar="$STATE_DIR/unowned-usr.tar"
+  pacman -Qlq | LC_ALL=C sort -u >"$owned" && [[ -s "$owned" ]] || return 1
+  find /usr -xdev \( -path /usr/local -o -path /usr/lib/modules -o -path /usr/src \
+      -o -path /usr/share/mime -o -path '/usr/lib/ghc-*' -o -name __pycache__ \) -prune \
+    -o \( -type f -o -type l \) ! -name '*.cache' ! -name locale-archive ! -name hwdb.bin \
+      ! -name gschemas.compiled ! -path /usr/share/info/dir ! -path '/usr/lib/luarocks/*/manifest' -print \
+    | LC_ALL=C sort | LC_ALL=C comm -23 - "$owned" | sed 's|^/||' >"$list" || return 1
+  tar -C / -cpf "$tar.new" --numeric-owner --no-recursion --verbatim-files-from -T "$list" || return 1
+  if (( $(stat -c %s "$tar.new") > 20 * 1024 * 1024 )); then
+    warn "unowned files under /usr come to more than 20 MiB; see $list and prune the generated ones in save_unowned_usr"
+    rm -f -- "$tar.new"
+    return 1
+  fi
+  mv -f -- "$tar.new" "$tar" || return 1
+  { printf '$ tar -tvf state/unowned-usr.tar\n'; tar -tvf "$tar"; } >"$MANIFEST_DIR/$STAMP-unowned-usr.txt"
+}
+
+msg "writing system manifests"
+run_manifest uname uname -a
+run_manifest os-release cat /etc/os-release
+run_manifest lsblk lsblk -f -o NAME,FSTYPE,FSVER,LABEL,UUID,FSAVAIL,FSUSE%,MOUNTPOINTS
+run_manifest findmnt findmnt -R -o TARGET,SOURCE,FSTYPE,OPTIONS
+run_manifest btrfs-subvolumes btrfs subvolume list /
+run_manifest pacman-explicit pacman -Qqe
+run_manifest pacman-native-explicit pacman -Qqen
+# pacman exits 1 with no output when nothing matches; an empty foreign list is a valid inventory.
+run_manifest pacman-foreign-explicit bash -c 'out=$(pacman -Qqem 2>&1); rc=$?; [[ -z $out ]] || printf "%s\n" "$out"; [[ $rc -eq 0 || ( $rc -eq 1 && -z $out ) ]]'
+run_manifest pacman-all pacman -Q
+run_manifest pacman-repos pacman-conf --repo-list
+mapfile -t extra_keys < <(extra_pacman_keys)
+printf '%s\n' "${extra_keys[@]}" >"$MANIFEST_DIR/$STAMP-pacman-key-ids.txt"
+if ((${#extra_keys[@]} > 0)); then
+  pacman-key --export "${extra_keys[@]}" >"$MANIFEST_DIR/$STAMP-pacman-keys.txt" 2>/dev/null || true
+fi
+# Package files under /etc that were not changed here. restore-now skips them:
+# the target's own (possibly newer) packages provide them.
+comm -23 \
+  <(pacman -Qlq | grep '^/etc/.*[^/]$' | sort -u) \
+  <(pacman -Qii | sed -nE 's#^(Backup Files *: +| +)(/etc/.*) \[modified\]$#\2#p' | sort -u) \
+  >"$MANIFEST_DIR/$STAMP-etc-package-pristine.txt" || true
+hw_detect
+hw_write >"$MANIFEST_DIR/$STAMP-hardware-profile.txt"
+printf '%s\n' "$KIT_DIR" >"$MANIFEST_DIR/$STAMP-kit-path.txt"
+if command -v flatpak >/dev/null 2>&1; then
+  run_manifest flatpak-system-apps flatpak list --system --app --columns=application,origin,branch
+  run_manifest flatpak-user-apps env -u XDG_SESSION_CLASS sudo -u "$REAL_USER" -H flatpak list --user --app --columns=application,origin,branch
+  run_manifest flatpak-system-overrides flatpak override --system --show
+  run_manifest flatpak-user-overrides env -u XDG_SESSION_CLASS sudo -u "$REAL_USER" -H flatpak override --user --show
+  run_manifest flatpak-remotes flatpak remotes --columns=name,url,options
+  run_manifest flatpak-app-overrides bash -c 'for a in $(flatpak list --app --columns=application); do printf "### %s\n" "$a"; flatpak override --show "$a" 2>/dev/null; env -u XDG_SESSION_CLASS sudo -u '"$REAL_USER"' -H flatpak override --user --show "$a" 2>/dev/null; done'
+fi
+run_manifest opt-ownership bash -c 'for d in /opt/*/; do printf "%s %s\n" "$(pacman -Qoq "$d" 2>/dev/null || echo UNOWNED)" "$d"; done'
+run_manifest unowned-usr-local bash -c 'find /usr/local -xdev -type f -printf "%p\n" | head -500'
+run_manifest user-groups bash -c 'id "$REAL_USER" && getent passwd "$REAL_USER"'
+run_manifest timezone-locale bash -c 'readlink -f /etc/localtime; localectl status'
+run_manifest system-enabled systemctl list-unit-files --state=enabled --no-legend
+run_manifest user-enabled env -u XDG_SESSION_CLASS sudo -u "$REAL_USER" env \
+  XDG_RUNTIME_DIR="/run/user/$REAL_UID" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
+  systemctl --user list-unit-files --state=enabled --no-legend
+run_manifest bootctl bootctl status
+run_manifest dns-status resolvectl status
+run_manifest network-status systemctl status iwd.service NetworkManager.service systemd-resolved.service
+run_manifest disk-free df -hT
+run_manifest btrfs-device-stats btrfs device stats /
+
+incomplete=0
+# The data drive is listed in fstab but not mounted: its data is not in
+# this snapshot. Say so instead of finishing quietly.
+if findmnt --fstab -n "$DATA_MOUNT" >/dev/null 2>&1 && ! mountpoint -q "$DATA_MOUNT"; then
+  warn "$DATA_MOUNT is in fstab but not mounted; it is not backed up this run"
+  incomplete=1
+  append_history backup warning "data drive not mounted"
+  notify_user 1 "Backup incomplete" "$DATA_MOUNT is not mounted; its data was skipped"
+fi
+
+for name in "${failed_manifests[@]}"; do
+  case "$name" in
+    pacman-native-explicit|pacman-foreign-explicit|pacman-repos|user-groups)
+      warn "recovery inventory $name failed; a rebuild from this run would miss it"
+      incomplete=1
+      append_history backup warning "recovery inventory failed: $name"
+      notify_user 1 "Backup incomplete" "The $name inventory failed; a rebuild from this run would miss it"
+      ;;
+  esac
+done
+
+if ! save_unowned_usr; then
+  warn "could not archive the unowned files under /usr; an earlier archive, if any, is kept"
+  incomplete=1
+  append_history backup warning "unowned /usr archive failed"
+  notify_user 1 "Backup incomplete" "Hand-installed files under /usr were not archived this run"
+fi
+
+# What to back up, worked out fresh each run. Written under the kit before
+# the btrfs snapshots are taken, so the snapshot namespace sees the same files.
+msg "finding backup targets"
+missing_targets=()
+scan_failed=0
+marked_targets="$(discover_marked)" || scan_failed=1
+{
+  # A leading "?" marks a path that not every machine has.
+  while IFS= read -r target; do
+    if [[ -e "${target#\?}" ]]; then
+      printf '%s\n' "${target#\?}"
+    elif [[ "$target" != \?* ]]; then
+      missing_targets+=("$target")
+    fi
+  done < <(conf_lines "$BACKUP_PATHS")
+  [[ -z "$marked_targets" ]] || printf '%s\n' "$marked_targets"
+} >"$RUN_DIR/files-from.txt"
+[[ -s "$RUN_DIR/files-from.txt" ]] || die "no backup targets; see $BACKUP_PATHS"
+msg "$(wc -l <"$RUN_DIR/files-from.txt") backup targets"
+cp "$RUN_DIR/files-from.txt" "$MANIFEST_DIR/$STAMP-backup-targets.txt"
+
+if (( scan_failed )); then
+  warn "the scan of $DATA_MOUNT stopped on an error; folders it did not reach are not backed up this run"
+  incomplete=1
+  append_history backup warning "marked-folder scan failed"
+  notify_user 1 "Backup incomplete" "The scan of $DATA_MOUNT stopped on an error; some folders may be missing"
+fi
+
+if ((${#missing_targets[@]} > 0)); then
+  warn "extra backup targets missing: ${missing_targets[*]}"
+  incomplete=1
+  append_history backup warning "missing targets: ${missing_targets[*]}"
+  notify_user 1 "Backup incomplete" "Not backed up: ${missing_targets[*]}"
+fi
+
+# --latest 1 is per host/paths group. Pick the newest by time across groups.
+snap_before="$(restic snapshots --tag system-state --json 2>/dev/null \
+               | jq -r 'sort_by(.time)[-1].id // "none"')"
+
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/consistent-backup.sh"
+
+# $1 is where the kit is visible to restic: the kit itself for a live backup,
+# /run/kit inside the snapshot namespace.
+restic_backup_args() {
+  local kit="$1"
+  backup_args=(
+    --retry-lock 10m
+    --cleanup-cache
+    --one-file-system
+    --exclude-caches
+    --exclude-if-present .nobackup
+    --exclude-file "$kit/config/excludes.txt"
+    --exclude "$REPO_DIR"
+    --exclude "$RESTIC_CACHE_DIR"
+    --exclude "$LOG_DIR"
+    --exclude "$RUN_DIR"
+    --skip-if-unchanged
+    --tag system-state
+    --tag "$(uname -n)"
+    --files-from-verbatim "$kit/.run/files-from.txt"
+  )
+  # The target list changes when marked folders come and go; without an explicit
+  # parent restic would re-read every file whenever it does.
+  [[ "$snap_before" != none ]] && backup_args+=(--parent "$snap_before")
+  (( DRY_RUN == 1 )) && backup_args+=(--dry-run)
+  return 0
+}
+
+msg "backing up"
+backup_rc=0
+backup_mode=live
+
+if [[ "$BACKUP_CONSISTENT" == 1 ]] && consistent_backup_supported && (( DRY_RUN == 0 )); then
+  backup_mode=snapshot
+  restic_backup_args /run/kit
+  run_consistent_backup "${backup_args[@]}" 2>&1 | tee "$LOG_FILE" || backup_rc="${PIPESTATUS[0]}"
+  if (( backup_rc != 0 && backup_rc != 3 )); then
+    warn "consistent snapshot backup failed (exit $backup_rc); retrying as a live backup"
+    append_history backup warning "snapshot backup exit $backup_rc; fell back to live"
+    backup_mode=live
+    backup_rc=0
+    restic_backup_args "$KIT_DIR"
+    restic backup "${backup_args[@]}" 2>&1 | tee "$LOG_FILE" || backup_rc="${PIPESTATUS[0]}"
+  fi
+else
+  [[ "$BACKUP_CONSISTENT" == 1 && "$DRY_RUN" == 0 ]] && \
+    warn "btrfs snapshot backup unavailable on this layout; using a live backup"
+  restic_backup_args "$KIT_DIR"
+  restic backup "${backup_args[@]}" 2>&1 | tee "$LOG_FILE" || backup_rc="${PIPESTATUS[0]}"
+fi
+
+if [[ "$backup_mode" == snapshot ]]; then
+  msg "backed up from btrfs read-only snapshots"
+else
+  msg "backup mode: $backup_mode"
+fi
+printf '[%s] backup mode: %s\n' "$(date +%H:%M:%S)" "$backup_mode" >>"$LOG_FILE"
+
+case "$backup_rc" in
+  0) ;;
+  3) warn "some source files could not be read; snapshot is incomplete but usable"
+     append_history backup warning "restic exit 3: unreadable source files" ;;
+  *) append_history backup failed "restic exit $backup_rc"
+     notify_user 2 "Backup failed" "restic exited $backup_rc — see $LOG_FILE"
+     die "restic backup failed with exit $backup_rc" ;;
+esac
+
+msg "recording tree sizes for scope-drift detection"
+{
+  printf '# tree sizes at %s (excluded trees should stay small)\n' "$(date -Is)"
+  du -xhd1 \
+    /etc /root /usr/local /var/lib \
+    "$REAL_HOME" \
+    "$REAL_HOME/.config" \
+    "$REAL_HOME/.local/share" \
+    "$REAL_HOME/.var/app" \
+    2>/dev/null | sort -rh
+} >"$MANIFEST_DIR/$STAMP-tree-sizes.txt" 2>&1 || true
+
+if (( DRY_RUN == 0 )); then
+  snap_after="$(restic snapshots --tag system-state --json 2>/dev/null \
+                 | jq -r 'sort_by(.time)[-1].short_id // "none"')"
+  if (( backup_rc == 3 || incomplete )); then
+    : # Reported at the end, after the snapshot is looked after like any other.
+  elif [[ "$snap_after" == "${snap_before:0:8}" ]]; then
+    append_history backup skipped "no changes since $snap_after"
+  else
+    snap_size="$(restic stats "$snap_after" --mode restore-size --json 2>/dev/null \
+                 | jq -r '.total_size // 0')"
+    append_history backup ok "snapshot $snap_after, restore-size $snap_size bytes"
+  fi
+fi
+
+if (( DRY_RUN == 1 )); then
+  msg "dry-run: skipping forget/prune/check/mirror"
+  msg "done: $KIT_DIR"
+  exit 0
+fi
+
+CHECK_INTERVAL_DAYS="${CHECK_INTERVAL_DAYS:-7}"
+PRUNE_INTERVAL_DAYS="${PRUNE_INTERVAL_DAYS:-7}"
+
+MANIFEST_KEEP_SETS="${MANIFEST_KEEP_SETS:-20}"
+LOG_KEEP="${LOG_KEEP:-60}"
+
+prune_kit_history() {
+  local stamps
+  # Manifest files are named <STAMP>-<name>.txt; keep the newest N stamps.
+  mapfile -t stamps < <(
+    find "$MANIFEST_DIR" -maxdepth 1 -type f -name '*-*.txt' -printf '%f\n' \
+      | grep -oE '^[0-9]{8}-[0-9]{6}' | sort -u | head -n -"$MANIFEST_KEEP_SETS"
+  )
+  local stamp
+  for stamp in "${stamps[@]}"; do
+    # Refuse to build a delete glob from anything that is not a timestamp.
+    [[ "$stamp" =~ ^[0-9]{8}-[0-9]{6}$ ]] || continue
+    find "$MANIFEST_DIR" -maxdepth 1 -type f -name "$stamp-*.txt" -delete
+  done
+
+  find "$LOG_DIR" -maxdepth 1 -type f -name 'backup-*.log' -printf '%T@ %p\n' \
+    | sort -rn | tail -n +$((LOG_KEEP + 1)) | cut -d' ' -f2- \
+    | while IFS= read -r f; do rm -f -- "$f"; done
+}
+
+# Retention is cheap and runs every time; prune (which rewrites packs) does not.
+# --group-by host,tags: the snapshot "paths" change whenever the discovered
+# folders do, and host,paths grouping would then never expire old ones.
+if [[ "$FORGET" == 1 ]]; then
+  msg "applying retention policy"
+  restic forget \
+    --compact \
+    --retry-lock 10m \
+    --group-by host,tags \
+    --tag system-state \
+    --keep-tag pinned \
+    --keep-last 3 \
+    --keep-daily 14 \
+    --keep-weekly 4 \
+    --keep-monthly 6 2>&1 | tee -a "$LOG_FILE"
+else
+  msg "FORGET=0: keeping every snapshot"
+fi
+
+if [[ "${FORCE_PRUNE:-0}" == 1 ]] || (( $(state_age_days prune) >= PRUNE_INTERVAL_DAYS )); then
+  msg "pruning repository (last prune $(state_age_days prune)d ago)"
+  restic prune --retry-lock 10m 2>&1 | tee -a "$LOG_FILE"
+  state_mark prune
+else
+  msg "skipping prune (last run $(state_age_days prune)d ago, interval ${PRUNE_INTERVAL_DAYS}d)"
+fi
+
+if [[ "${FORCE_CHECK:-0}" == 1 ]] || (( $(state_age_days check) >= CHECK_INTERVAL_DAYS )); then
+  msg "checking repository subset: $CHECK_SUBSET"
+  restic check --retry-lock 10m --read-data-subset="$CHECK_SUBSET" 2>&1 | tee -a "$LOG_FILE"
+  state_mark check
+else
+  msg "skipping data check (last run $(state_age_days check)d ago, interval ${CHECK_INTERVAL_DAYS}d)"
+fi
+
+prune_kit_history
+
+if [[ "${MIRROR:-1}" == 1 ]] && [[ -x "$CODE_DIR/bin/mirror-backup" ]]; then
+  msg "mirroring repository off-drive"
+  MIRROR_INLINE=1 "$CODE_DIR/bin/mirror-backup" || warn "mirror failed; primary backup is intact"
+fi
+
+# An incomplete snapshot is kept, but it must not count as a good backup.
+if (( backup_rc == 3 )); then
+  notify_user 2 "Backup incomplete" "Some files could not be read — see $LOG_FILE"
+fi
+if (( backup_rc == 3 || incomplete )); then
+  die "backup finished without some files; see $LOG_FILE"
+fi
+
+msg "done: $KIT_DIR"

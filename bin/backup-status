@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+STALE_BACKUP_DAYS="${STALE_BACKUP_DAYS:-3}"
+STALE_MIRROR_DAYS="${STALE_MIRROR_DAYS:-7}"
+
+usage() {
+  cat <<'EOF'
+Print backup, mirror, prune, check, and timer status.
+
+  ./bin/backup-status
+  ./bin/backup-status -h|--help
+
+Environment:
+  STALE_BACKUP_DAYS   fail if last ok/skipped backup is this many days old (default 3)
+  STALE_MIRROR_DAYS   fail if last ok mirror is this many days old (default 7)
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+iso_age_days() {
+  local iso="$1" epoch now
+  [[ -n "$iso" ]] || { printf '99999\n'; return 0; }
+  epoch="$(date -d "$iso" +%s 2>/dev/null || echo "")"
+  [[ "$epoch" =~ ^[0-9]+$ ]] || { printf '99999\n'; return 0; }
+  now="$(date +%s)"
+  printf '%s\n' $(( (now - epoch) / 86400 ))
+}
+
+last_history() {
+  local event="$1" statuses="$2"
+  [[ -f "$HISTORY_FILE" ]] || return 0
+  awk -F'\t' -v ev="$event" -v st="$statuses" '
+    BEGIN { n=split(st, a, /,/); for (i=1;i<=n;i++) ok[a[i]]=1 }
+    $2==ev && ($3 in ok) { ts=$1; det=$4 }
+    END { if (ts!="") printf "%s\t%s\n", ts, det }
+  ' "$HISTORY_FILE"
+}
+
+backup_row="$(last_history backup "ok,skipped" || true)"
+backup_ts="${backup_row%%$'\t'*}"
+backup_det="${backup_row#*$'\t'}"
+[[ "$backup_row" == *$'\t'* ]] || backup_det=""
+backup_age="$(iso_age_days "$backup_ts")"
+
+mirror_row="$(last_history mirror "ok" || true)"
+mirror_ts="${mirror_row%%$'\t'*}"
+mirror_det="${mirror_row#*$'\t'}"
+[[ "$mirror_row" == *$'\t'* ]] || mirror_det=""
+mirror_age="$(iso_age_days "$mirror_ts")"
+
+printf 'backup last:  %s (%sd ago) %s\n' "${backup_ts:-never}" "$backup_age" "$backup_det"
+if command -v restic >/dev/null 2>&1 && [[ -f "$PASS_FILE" ]]; then
+  RESTIC_REPOSITORY="$REPO_DIR" RESTIC_PASSWORD_FILE="$PASS_FILE" RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" \
+    restic snapshots --tag system-state --json 2>/dev/null \
+    | jq -r 'sort_by(.time)[-1].id // empty' \
+    | { read -r sid && [[ -n "$sid" ]] && RESTIC_REPOSITORY="$REPO_DIR" RESTIC_PASSWORD_FILE="$PASS_FILE" RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" restic snapshots "$sid" --compact; } 2>/dev/null || true
+fi
+
+printf 'mirror last:  %s (%sd ago) %s\n' "${mirror_ts:-never}" "$mirror_age" "$mirror_det"
+if [[ -n "${MIRROR_DEST:-}" && -f "$MIRROR_DEST/config" ]]; then
+  RESTIC_REPOSITORY="$MIRROR_DEST" RESTIC_PASSWORD_FILE="$PASS_FILE" RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" \
+    restic snapshots --compact 2>/dev/null | tail -5 || true
+fi
+
+usb_row="$(last_history usb "ok" || true)"
+usb_ts="${usb_row%%$'\t'*}"
+printf 'usb last:     %s (%sd ago) %s\n' "${usb_ts:-never}" "$(iso_age_days "$usb_ts")" "${usb_row#*$'\t'}"
+if [[ ! -r "$HISTORY_FILE" ]]; then
+  printf 'usb warning:  cannot read %s, so the copy is unconfirmed\n' "$HISTORY_FILE"
+elif [[ "$(awk -F'\t' '$2 == "usb" { s = $3 } END { print s }' "$HISTORY_FILE")" == failed ]]; then
+  printf 'usb warning:  the latest copy attempt failed; do not rely on the stick\n'
+fi
+
+printf 'prune age:    %sd\n' "$(state_age_days prune)"
+printf 'check age:    %sd\n' "$(state_age_days check)"
+
+if command -v restic >/dev/null 2>&1 && [[ -f "$PASS_FILE" ]]; then
+  RESTIC_REPOSITORY="$REPO_DIR" RESTIC_PASSWORD_FILE="$PASS_FILE" RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" \
+    restic stats --mode raw-data 2>/dev/null || true
+fi
+df -hT "$REPO_DIR" "${MIRROR_DEST:-/}" 2>/dev/null || df -hT "$REPO_DIR"
+
+printf 'timer:        %s\n' "$(systemctl is-active linux-backup.timer 2>/dev/null || echo unknown)"
+printf 'timer enabled:%s\n' "$(systemctl is-enabled linux-backup.timer 2>/dev/null || echo unknown)"
+
+stale=0
+if (( backup_age >= STALE_BACKUP_DAYS )); then
+  warn "backup is stale (${backup_age}d >= ${STALE_BACKUP_DAYS}d)"
+  stale=1
+fi
+if (( mirror_age >= STALE_MIRROR_DAYS )); then
+  warn "mirror is stale (${mirror_age}d >= ${STALE_MIRROR_DAYS}d)"
+  stale=1
+fi
+exit "$stale"

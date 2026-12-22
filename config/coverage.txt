@@ -1,0 +1,32 @@
+# What a backup and a restore must contain. Read by bin/verify-backup (against
+# the latest snapshot) and bin/check-restore (against a restored tree).
+# This is an example: list what you would miss most.
+#
+#   keep <path>                 in the snapshot; on the target after restore
+#   usr <path>                  a hand-installed file under /usr that no package
+#                               owns (backup-now archives every such file)
+#   drop <path>                 nothing at or under it (an empty folder is fine)
+#   ref <path>                  in the snapshot; restore-now never applies it, it
+#                               goes to /var/lib/restore-now/reference
+#   hw <trait> <path>           on the target only when the trait holds there,
+#                               else in the reference tree
+#   line <trait> <file> <regex> the line is active in <file> when the trait
+#                               holds, commented out otherwise
+#
+# ~ is the backup user's home. Paths are literal, no globs.
+
+# --- User data and keys ---
+keep ~/.bashrc
+keep ~/.ssh
+keep ~/.config
+
+# --- Rebuilt from packages, or worthless on a new machine ---
+drop /usr/lib
+drop /usr/share
+drop /var/cache
+drop /var/lib/systemd/coredump
+drop ~/.cache
+
+# --- This machine's identity and disks: reference only ---
+ref /etc/fstab
+ref /etc/shadow

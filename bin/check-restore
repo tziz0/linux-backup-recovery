@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/hardware.sh"
+# shellcheck disable=SC1091
+source "$CODE_DIR/bin/lib/coverage.sh"
+
+usage() {
+  cat <<'USAGE'
+Check a restored system against config/coverage.txt.
+
+  check-restore              this system, after restore-now
+  check-restore --root DIR   a tree restored with restore-now --root DIR
+
+Uses the hardware traits restore-now recorded for the target. Prints one line
+per row and exits 1 if any row fails.
+USAGE
+}
+
+ORIG_ARGS=("$@")
+ROOT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --root) ROOT="$(realpath -m -- "${2:?--root needs a directory}")"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ "$ROOT" == / ]] && ROOT=""
+rerun_as_root "${ORIG_ARGS[@]}"
+
+T="$ROOT"
+STATE="$T/var/lib/restore-now"
+REF="$STATE/reference"
+[[ -f "$STATE/hardware" && -f "$STATE/user" ]] || die "no restore-now state in $STATE"
+hw_load_profile "$STATE/hardware"
+USER_HOME="/home/$(cat "$STATE/user")"
+
+passed=0 failed=0 skipped=0
+ok() { printf 'ok    %s\n' "$*"; passed=$((passed + 1)); }
+bad() { printf 'FAIL  %s\n' "$*"; failed=$((failed + 1)); }
+skip() { printf 'skip  %s\n' "$*"; skipped=$((skipped + 1)); }
+
+exists() { [[ -e "$1" || -L "$1" ]]; }
+# Absent, or a directory with nothing in it.
+empty() { ! exists "$1" || { [[ -d "$1" && ! -L "$1" ]] && [[ -z "$(find "$1" -mindepth 1 -print -quit)" ]]; }; }
+# A drop path may hold the hand-installed files restore-now unpacked from the
+# kit's unowned-/usr archive (usr rows), and nothing else.
+USR_LIST="$STATE/unowned-usr.list"
+[[ -f "$USR_LIST" ]] || USR_LIST=/dev/null
+only_unpacked() {
+  [[ -d "$1" && ! -L "$1" ]] && [[ -z "$(find "$1" -mindepth 1 ! -type d -printf "${1#"$T"}/%P\n" | grep -vxF -f "$USR_LIST" | head -n 1)" ]]
+}
+same() {
+  if [[ -d "$1" && -d "$2" ]]; then diff -rq -- "$1" "$2" >/dev/null 2>&1; else cmp -s -- "$1" "$2"; fi
+}
+# With the data drive present, its contents stay on the drive and are not
+# restored into a --root tree.
+on_drive() { [[ "${HW[data_drive]:-0}" == 1 && -n "$ROOT" && "$1" == "$DATA_MOUNT"/* ]]; }
+
+while IFS=$'\t' read -r kind trait path re; do
+  case "$kind" in
+    keep)
+      if on_drive "$path"; then skip "keep $path (on the data drive)"
+      elif exists "$T$path"; then ok "keep $path"
+      else bad "keep $path: missing"
+      fi ;;
+    usr)
+      if exists "$T$path"; then ok "usr $path"
+      else bad "usr $path: missing"
+      fi ;;
+    drop)
+      if [[ -z "$ROOT" ]]; then skip "drop $path (packages recreate it on a live system)"
+      elif on_drive "$path"; then skip "drop $path (on the data drive)"
+      elif empty "$T$path" || only_unpacked "$T$path"; then ok "drop $path"
+      else bad "drop $path: present"
+      fi ;;
+    ref)
+      if ! exists "$REF$path"; then bad "ref $path: not in $REF"
+      elif exists "$T$path" && same "$T$path" "$REF$path"; then bad "ref $path: applied to the target"
+      else ok "ref $path"
+      fi ;;
+    hw)
+      if hw_holds "$trait"; then
+        if ! exists "$T$path"; then bad "hw $trait $path: missing although $trait=1"
+        elif exists "$REF$path"; then bad "hw $trait $path: also in the reference tree"
+        else ok "hw $trait=1 $path applied"
+        fi
+      else
+        if exists "$T$path"; then bad "hw $trait $path: applied although $trait=0"
+        elif ! exists "$REF$path"; then bad "hw $trait $path: not in the reference tree"
+        else ok "hw $trait=0 $path withheld"
+        fi
+      fi ;;
+    line)
+      if [[ ! -f "$T$path" ]]; then bad "line $path: file missing"; continue; fi
+      active="$(grep -E -- "$re" "$T$path" | grep -cvE '^(-- |# )' || true)"
+      commented="$(grep -E '^(-- |# )' "$T$path" | sed -E 's/^(-- |# )//' | grep -cE -- "$re" || true)"
+      if hw_holds "$trait"; then
+        if ((active > 0)); then ok "line $trait=1 $path active"; else bad "line $trait $path: not active although $trait=1"; fi
+      else
+        if ((active == 0 && commented > 0)); then ok "line $trait=0 $path commented out"
+        else bad "line $trait $path: active=$active commented=$commented although $trait=0"
+        fi
+      fi ;;
+  esac
+done < <(coverage_rows "$USER_HOME")
+
+printf '\n%d ok, %d failed, %d skipped (%s)\n' "$passed" "$failed" "$skipped" "${ROOT:-this system}"
+((failed == 0))

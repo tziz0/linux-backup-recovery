@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# backup-usb copies this file to the top of the stick's backup-kit folder. It
+# runs from there on the new laptop, with none of the kit installed yet, so it
+# can't use common.sh.
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in
+  -h|--help)
+    cat <<'EOF'
+Unpack the kit from this stick and start restore-now.
+
+  bash /run/media/$USER/<stick>/backup-kit/restore-from-usb
+
+Run it on a fresh Arch-based install, from the same username as the old laptop,
+once the laptop is online. Safe to run again after a stop.
+EOF
+    exit 0 ;;
+esac
+(( $# == 0 )) || die "takes no arguments; see --help"
+(( EUID != 0 )) || die "run this as your normal user, not with sudo"
+
+src="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+[[ -f "$src/kit-files.tar" && -f "$src/restic-repo/config" ]] || \
+  die "$src is not a finished backup-usb copy"
+
+# Before the long copy, not after it: restore-now refuses a different username.
+owner="$(tar -tvf "$src/kit-files.tar" linux-backup-recovery/restore-now | awk '{print $2}')"
+owner="${owner%%/*}"
+[[ "$owner" == "$USER" ]] || die "this backup belongs to '$owner'; install with that username"
+
+kit="$HOME/Documents/linux-backup-recovery"
+if [[ -f "$kit/restic-repo/config" ]] && ! cmp -s -- "$src/restic-repo/config" "$kit/restic-repo/config"; then
+  die "$kit already holds a different repository; move it away first"
+fi
+
+# What is left of the repository, then an extracted snapshot about the same size,
+# twice over. A rerun already has part of the repository.
+repo_size="$(du -sb -- "$src/restic-repo" | cut -f1)"
+have=0
+[[ -d "$kit/restic-repo" ]] && have="$(du -sb -- "$kit/restic-repo" | cut -f1)"
+(( have < repo_size )) || have="$repo_size"
+need=$(( repo_size - have + repo_size * 2 + 2 * 1024 * 1024 * 1024 ))
+mkdir -p -- "$HOME/Documents"
+avail="$(df -B1 --output=avail -- "$HOME/Documents" | tail -n 1 | tr -d ' ')"
+(( avail >= need )) || die "need about $(( need >> 30 )) GiB free in $HOME, have $(( avail >> 30 )) GiB"
+
+printf 'unpacking the kit\n'
+tar -C "$HOME/Documents" -xf "$src/kit-files.tar"
+
+printf 'copying the repository, about %d GiB\n' $(( repo_size >> 30 ))
+if command -v rsync >/dev/null 2>&1; then
+  rsync -r --size-only --no-perms --no-times --info=progress2 -- "$src/restic-repo/" "$kit/restic-repo/"
+else
+  cp -R -- "$src/restic-repo/." "$kit/restic-repo/"
+fi
+
+exec bash "$kit/restore-now"

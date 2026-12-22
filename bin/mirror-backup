@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+
+usage() {
+  cat <<'EOF'
+Mirror the restic repository onto a second physical drive, with a copy of
+this kit beside it (without the password) so restore-now can run from that
+drive alone.
+
+  ./bin/mirror-backup
+  ./bin/mirror-backup -h|--help
+
+Environment:
+  MIRROR_INLINE=1   skip taking .backup-now.lock (parent backup-now already holds it)
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+rerun_as_root "$@"
+
+# Every failed exit leaves a history row. The preflight checks below die without
+# one, and the last row would still read "mirror ok".
+mirror_logged=0
+mirror_notified=0   # a preflight failure (space, wrong repository) also says so once
+record_mirror_exit() {
+  local rc=$?
+  trap - EXIT
+  if (( rc != 0 )); then
+    if (( ! mirror_logged )); then
+      append_history mirror failed "exit $rc before the copy finished; see the linux-backup journal" || true
+    fi
+    if (( ! mirror_notified )); then
+      notify_user 1 "Backup mirror failed" "Primary backup is intact. See the linux-backup journal." || true
+    fi
+  fi
+  exit "$rc"
+}
+trap record_mirror_exit EXIT
+
+REAL_USER="$(real_user)"
+export REAL_USER
+REAL_GROUP="$(real_group)"
+RUN_LOCK="$KIT_DIR/.backup-now.lock"
+
+[[ -n "${MIRROR_DEST:-}" ]] || die "MIRROR_DEST is empty"
+MIRROR_CHECK_INTERVAL_DAYS="${MIRROR_CHECK_INTERVAL_DAYS:-14}"
+MIRROR_KIT_DEST="${MIRROR_KIT_DEST:-$(dirname -- "$MIRROR_DEST")/backup-kit}"
+
+if [[ "${MIRROR_INLINE:-0}" != 1 ]]; then
+  exec 9>"$RUN_LOCK"
+  flock -n 9 || { mirror_notified=1; die "another backup-now run is active"; }
+fi
+
+
+dst_parent="$(dirname -- "$MIRROR_DEST")"
+if [[ ! -d "$dst_parent" ]]; then
+  warn "mirror destination $dst_parent is not present; skipping mirror"
+  append_history mirror failed "destination parent missing: $dst_parent"
+  return 0 2>/dev/null || exit 0
+fi
+if ! mountpoint -q "$dst_parent"; then
+  warn "mirror destination $dst_parent is not a mountpoint; skipping mirror"
+  append_history mirror failed "destination not mounted: $dst_parent"
+  return 0 2>/dev/null || exit 0
+fi
+
+src_fs="$(df -P "$REPO_DIR"   | awk 'NR==2 {print $1}')"
+dst_fs="$(df -P "$dst_parent" | awk 'NR==2 {print $1}')"
+[[ -n "$src_fs" && -n "$dst_fs" ]] || die "could not determine filesystems for the mirror check"
+[[ "$src_fs" != "$dst_fs" ]] || \
+  die "mirror destination is on the same filesystem ($src_fs) as the repository; a drive failure would lose both"
+
+# Packs already on the mirror are reused, so budget only what rsync would send.
+space_stats="$(LC_ALL=C as_root rsync -an --stats --exclude='/locks/***' "$REPO_DIR/" "$MIRROR_DEST/")" ||
+  die "cannot estimate mirror transfer size"
+transfer_bytes="$(awk -F': ' '/^Total transferred file size:/ {gsub(/[^0-9]/, "", $2); print $2}' <<<"$space_stats")"
+[[ "$transfer_bytes" =~ ^[0-9]+$ ]] || die "cannot parse mirror transfer size"
+need_kib=$(( (transfer_bytes + 1023) / 1024 ))
+need_kib=$(( need_kib + need_kib / 10 ))
+free_kib="$(df -Pk "$dst_parent" | awk 'NR==2 {print $4}')"
+if [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib < need_kib )); then
+  die "mirror destination has ${free_kib} KiB free; need ${need_kib} KiB (transfer plus 10%)"
+fi
+
+# --delete below makes the mirror an exact copy. If it holds a different
+# repository (the kit re-initialized, or MIRROR_DEST pointed elsewhere), that
+# would erase the only other copy of the old one.
+repo_id() {
+  RESTIC_REPOSITORY="$1" RESTIC_PASSWORD_FILE="$PASS_FILE" RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" \
+    restic cat config --no-lock --json | jq -er '.id // empty'
+}
+if [[ -f "$MIRROR_DEST/config" ]]; then
+  src_id="$(repo_id "$REPO_DIR")" || die "cannot read source repository id at $REPO_DIR; check the repository and password"
+  dst_id="$(repo_id "$MIRROR_DEST")" || die "cannot read mirror repository id at $MIRROR_DEST; check the repository and password"
+  if [[ -z "$src_id" || "$src_id" != "$dst_id" ]]; then
+    append_history mirror failed "repository id mismatch: ${src_id:-?} vs ${dst_id:-?}"
+    mirror_logged=1
+    die "$MIRROR_DEST holds a different repository (${dst_id:-unreadable}, here ${src_id:-unreadable}); move it aside to mirror this one"
+  fi
+fi
+
+mkdir -p "$MIRROR_DEST"
+bytes_line=""
+rsync_out=""
+
+run_rsync() {
+  as_root rsync -a --info=stats1 "$@"
+}
+
+msg "mirroring repository to $MIRROR_DEST"
+as_root mkdir -p "$MIRROR_DEST/locks"
+# `if ! { ... }` disables set -e for the group. Chain with && so the first
+# failed rsync is the group's status. The last command in the group is the
+# delete rsync: printf/awk after it would hide a failed rsync the same way
+# mkdir used to.
+if ! {
+  run_rsync "$REPO_DIR/keys/"   "$MIRROR_DEST/keys/" &&
+  run_rsync "$REPO_DIR/data/"   "$MIRROR_DEST/data/" &&
+  run_rsync "$REPO_DIR/config"  "$MIRROR_DEST/config" &&
+  run_rsync "$REPO_DIR/index/"  "$MIRROR_DEST/index/" &&
+  run_rsync "$REPO_DIR/snapshots/" "$MIRROR_DEST/snapshots/" &&
+  # locks/ is deliberately never mirrored: a stale lock copied to the mirror
+  # makes it look busy at exactly the moment it is needed, during a restore.
+  rsync_out="$(run_rsync --delete --exclude='/locks/***' "$REPO_DIR/" "$MIRROR_DEST/")"
+}; then
+  append_history mirror failed "rsync failed"
+  mirror_logged=1
+  notify_user 1 "Backup mirror failed" "Primary backup is intact. See kit logs."
+  mirror_notified=1
+  die "mirror rsync failed"
+fi
+printf '%s\n' "$rsync_out"
+bytes_line="$(awk -F': ' '/Total transferred file size/{print $2}' <<<"$rsync_out")"
+
+kit_copy_failed=0
+msg "copying the kit to $MIRROR_KIT_DEST"
+mkdir -p "$MIRROR_KIT_DEST"
+if rsync -a --delete \
+     --exclude='/restic-repo' --exclude='/restic-cache/' --exclude='/logs/' \
+     --exclude='/.run/' --exclude='/restic-password.txt' --exclude='/.backup-now.lock' \
+     "$KIT_DIR/" "$MIRROR_KIT_DEST/"; then
+  ln -sfn "$(realpath --relative-to="$MIRROR_KIT_DEST" "$MIRROR_DEST")" "$MIRROR_KIT_DEST/restic-repo"
+else
+  # A failure, not a warning: a stale or missing
+  # recovery kit beside an intact repository looked like a good mirror.
+  # Recorded here, before the repository check below, which can itself fail and exit.
+  kit_copy_failed=1
+  warn "kit copy to $MIRROR_KIT_DEST failed; the repository mirror is intact"
+  append_history mirror failed "kit copy to $MIRROR_KIT_DEST failed; repository mirror intact"
+  mirror_logged=1
+  notify_user 1 "Backup mirror kit copy failed" "The repository mirror is intact, but the recovery scripts beside it are stale. See kit logs."
+  mirror_notified=1
+fi
+
+as_root chown -R "$REAL_USER:$REAL_GROUP" "$MIRROR_DEST" "$MIRROR_KIT_DEST" 2>/dev/null || true
+
+if (( $(state_age_days mirror-check) >= MIRROR_CHECK_INTERVAL_DAYS )); then
+  msg "checking mirror repository"
+  RESTIC_REPOSITORY="$MIRROR_DEST" RESTIC_PASSWORD_FILE="$PASS_FILE" \
+    RESTIC_CACHE_DIR="$RESTIC_CACHE_DIR" restic check --retry-lock 5m
+  state_mark mirror-check
+fi
+
+(( kit_copy_failed )) && die "kit copy to $MIRROR_KIT_DEST failed"
+append_history mirror ok "${bytes_line:-rsync complete}"
+state_mark mirror
+msg "mirror done: $MIRROR_DEST"

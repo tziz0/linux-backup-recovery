@@ -1,0 +1,7 @@
+# What backup-now reads. Each filesystem needs its own line, because restic runs
+# with --one-file-system. A path that is missing marks the backup incomplete;
+# a leading "?" makes it optional. excludes.txt says what is skipped inside them.
+/
+/home
+/var/log
+?/boot/limine.conf

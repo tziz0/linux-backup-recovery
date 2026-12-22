@@ -1,0 +1,16 @@
+[Unit]
+Description=Encrypted restic system backup
+Documentation=file://@KIT_DIR@/README.md
+After=network-online.target local-fs.target
+ConditionACPower=true
+OnFailure=linux-backup-failure.service
+
+[Service]
+Type=oneshot
+Environment=SUDO_USER=@REAL_USER@
+Environment=BACKUP_LOCK_WAIT=600
+ExecStart=@CODE_DEST@/backup-now
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+TimeoutStartSec=6h
